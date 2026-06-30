@@ -1,0 +1,38 @@
+# --- Secrets & credentials ---
+.env
+.env.*
+!.env.example
+certs/
+
+# --- Python ---
+.venv/
+venv/
+env/
+__pycache__/
+*.py[cod]
+*.egg-info/
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+
+# --- Downloaded model weights & caches (large, auto-downloaded on first run) ---
+models/
+*.onnx
+*.ckpt
+*.pt
+*.pth
+~/.cache/DeepFilterNet/
+
+# --- Runtime / debug artifacts ---
+last_turn.*
+*.wav
+*.webm
+*.log
+server.log
+
+# --- OS / editor ---
+.DS_Store
+Thumbs.db
+.idea/
+.vscode/
+*.swp

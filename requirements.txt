@@ -1,0 +1,21 @@
+fastapi
+uvicorn[standard]
+websockets
+openai
+torch
+torchaudio
+faster-whisper
+# Noise suppression engines (server-side):
+deepfilternet
+pyrnnoise
+webrtcvad
+silero-vad
+"setuptools<81"   # webrtcvad imports pkg_resources, removed in setuptools 81+
+kokoro>=0.9.2
+soundfile
+soxr
+librosa
+numpy
+python-dotenv
+# Optional Piper fallback (set TTS_MODEL=piper to use):
+# piper-tts

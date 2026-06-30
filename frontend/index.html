@@ -1,0 +1,563 @@
+<meta charset="utf-8" />
+<meta name="viewport" content="width=device-width, initial-scale=1" />
+<title>Voice Agent</title>
+<link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 100 100'%3E%3Ctext y='.9em' font-size='90'%3E%F0%9F%8E%99%EF%B8%8F%3C/text%3E%3C/svg%3E" />
+<style>
+  :root {
+    --bg:#0a0d14; --bg2:#0e1320; --panel:rgba(255,255,255,.04);
+    --panel-solid:#141a26; --line:rgba(255,255,255,.08); --txt:#eef1f7;
+    --mut:#8b93a6; --user1:#6366f1; --user2:#8b5cf6; --asst:#1b2230;
+    --accent:#6366f1; --accent2:#22d3ee; --ok:#22c55e; --danger:#ef4444;
+  }
+  * { box-sizing:border-box; }
+  html,body { height:100%; }
+  body {
+    margin:0; color:var(--txt); display:flex; flex-direction:column; height:100vh;
+    font:15px/1.55 ui-sans-serif,system-ui,-apple-system,"Segoe UI",Roboto,sans-serif;
+    background:
+      radial-gradient(1200px 600px at 12% -10%, rgba(99,102,241,.18), transparent 60%),
+      radial-gradient(1000px 600px at 110% 10%, rgba(34,211,238,.12), transparent 55%),
+      linear-gradient(180deg, var(--bg2), var(--bg));
+    background-attachment:fixed;
+  }
+  header {
+    display:flex; align-items:center; gap:12px; padding:14px 22px;
+    border-bottom:1px solid var(--line); backdrop-filter:blur(8px);
+    background:rgba(10,13,20,.5);
+  }
+  .logo { width:34px; height:34px; border-radius:10px; display:grid; place-items:center;
+          font-size:18px; background:linear-gradient(135deg,var(--accent),var(--accent2));
+          box-shadow:0 4px 16px rgba(99,102,241,.45); }
+  header h1 { font-size:18px; margin:0; font-weight:700; letter-spacing:.2px;
+              background:linear-gradient(90deg,#fff,#bcd0ff);
+              -webkit-background-clip:text; background-clip:text; color:transparent; }
+  .pill { margin-left:auto; display:flex; align-items:center; gap:8px; font-size:13px;
+          color:var(--mut); padding:6px 12px; border:1px solid var(--line);
+          border-radius:999px; background:var(--panel); }
+  #dot { width:9px; height:9px; border-radius:50%; background:var(--danger);
+         box-shadow:0 0 0 0 rgba(239,68,68,.5); }
+  #dot.on { background:var(--ok); animation:pulse 2s infinite; }
+  @keyframes pulse { 0%{box-shadow:0 0 0 0 rgba(34,197,94,.5)} 70%{box-shadow:0 0 0 7px rgba(34,197,94,0)} 100%{box-shadow:0 0 0 0 rgba(34,197,94,0)} }
+  main { flex:1; overflow-y:auto; padding:24px 18px; display:flex; flex-direction:column;
+         gap:12px; max-width:920px; width:100%; margin:0 auto; }
+  .turn { max-width:74%; padding:11px 15px; border-radius:16px; white-space:pre-wrap;
+          font-size:14.5px; box-shadow:0 2px 10px rgba(0,0,0,.25); animation:rise .25s ease; }
+  @keyframes rise { from{opacity:0; transform:translateY(6px)} to{opacity:1; transform:none} }
+  .turn.user { align-self:flex-end; color:#fff; border-bottom-right-radius:5px;
+               background:linear-gradient(135deg,var(--user1),var(--user2)); }
+  .turn.asst { align-self:flex-start; background:var(--asst); border:1px solid var(--line);
+               border-bottom-left-radius:5px; }
+  .turn.sys { align-self:center; color:var(--mut); font-size:12px; background:none; box-shadow:none; }
+  footer { border-top:1px solid var(--line); padding:16px 20px;
+           background:rgba(10,13,20,.66); backdrop-filter:blur(10px);
+           display:flex; flex-direction:column; gap:14px; }
+  .footwrap { max-width:920px; width:100%; margin:0 auto; display:flex; flex-direction:column; gap:14px; }
+  .row { display:flex; gap:14px; flex-wrap:wrap; align-items:flex-end; }
+  .talkrow { display:flex; gap:22px; align-items:center; justify-content:center; }
+  .talk { width:96px; height:96px; border-radius:50%; border:none; cursor:pointer;
+          font-size:13px; font-weight:700; color:#fff; user-select:none; transition:.12s;
+          background:linear-gradient(135deg,#3b4252,#2a2f3d); border:1px solid var(--line); }
+  .talk.rec { background:linear-gradient(135deg,var(--danger),#f97316);
+              transform:scale(1.06); box-shadow:0 0 0 10px rgba(239,68,68,.15); }
+  .talk:disabled { opacity:.35; cursor:not-allowed; }
+  .call { height:56px; padding:0 28px; border-radius:999px; border:none; cursor:pointer;
+          font-size:15.5px; font-weight:700; color:#fff; letter-spacing:.3px; transition:.15s;
+          background:linear-gradient(135deg,var(--ok),#15a34a); box-shadow:0 8px 24px rgba(34,197,94,.35); }
+  .call:hover { transform:translateY(-1px); }
+  .call.active { background:linear-gradient(135deg,var(--danger),#dc2626); box-shadow:0 8px 24px rgba(239,68,68,.4); }
+  .call.listening { animation:glowG 1.6s infinite; }
+  .call.speaking { animation:glowB 1.2s infinite; }
+  @keyframes glowG { 0%,100%{box-shadow:0 0 0 0 rgba(34,197,94,.0),0 8px 24px rgba(239,68,68,.4)} 50%{box-shadow:0 0 0 8px rgba(34,197,94,.18),0 8px 24px rgba(239,68,68,.4)} }
+  @keyframes glowB { 0%,100%{box-shadow:0 0 0 0 rgba(99,102,241,0),0 8px 24px rgba(239,68,68,.4)} 50%{box-shadow:0 0 0 10px rgba(99,102,241,.28),0 8px 24px rgba(239,68,68,.4)} }
+  label { font-size:11px; text-transform:uppercase; letter-spacing:.5px; color:var(--mut);
+          display:flex; flex-direction:column; gap:5px; font-weight:600; }
+  select, input, textarea, button.btn {
+    background:var(--panel-solid); color:var(--txt); border:1px solid var(--line);
+    border-radius:9px; padding:8px 10px; font:inherit; font-size:13px; outline:none;
+    transition:border-color .15s, box-shadow .15s; }
+  select:focus, input:focus, textarea:focus { border-color:var(--accent);
+    box-shadow:0 0 0 3px rgba(99,102,241,.2); }
+  input[type=range] { padding:0; accent-color:var(--accent); width:130px; }
+  textarea { width:100%; resize:vertical; min-height:42px; text-transform:none; letter-spacing:0; }
+  details { border:1px solid var(--line); border-radius:11px; padding:10px 14px; background:var(--panel); }
+  summary { cursor:pointer; font-size:13px; color:var(--txt); font-weight:600; }
+  .markers { display:grid; grid-template-columns:repeat(4,1fr); gap:8px; margin-top:12px; }
+  .markers label { flex-direction:row; align-items:center; gap:6px; color:var(--txt);
+                   text-transform:none; letter-spacing:0; font-weight:500; }
+  .btn { cursor:pointer; font-weight:600; align-self:flex-end; }
+  .btn:hover { border-color:var(--accent); }
+  .vu { height:6px; width:0; max-width:340px; border-radius:999px; align-self:center;
+        transition:width .05s; background:linear-gradient(90deg,var(--accent),var(--accent2)); box-shadow:0 0 12px rgba(99,102,241,.5); }
+  .warn { color:#fbbf24; font-size:13px; text-align:center; }
+  ::-webkit-scrollbar { width:10px; } ::-webkit-scrollbar-thumb { background:rgba(255,255,255,.1); border-radius:8px; }
+</style>
+
+<header>
+  <div class="logo">🎙️</div>
+  <h1>Voice Agent</h1>
+  <div class="pill"><span id="dot"></span><span id="state">connecting…</span></div>
+</header>
+
+<main id="log"></main>
+
+<footer><div class="footwrap">
+  <div id="warn" class="warn" style="display:none"></div>
+  <div class="vu" id="vu"></div>
+  <div class="talkrow">
+    <button id="talk" class="talk" disabled>Hold to Talk</button>
+    <button id="call" class="call">📞 Start Call</button>
+  </div>
+
+  <div class="row">
+    <label>STT engine
+      <select id="stt">
+        <option value="local">Local Whisper (free)</option>
+        <option value="openai">OpenAI (accurate, paid)</option>
+        <option value="browser">Browser (free, Chrome)</option>
+      </select>
+    </label>
+    <label>Noise suppression
+      <select id="denoise">
+        <option value="deepfilternet">DeepFilterNet (best)</option>
+        <option value="rnnoise">RNNoise</option>
+        <option value="webrtc">WebRTC (browser)</option>
+        <option value="none">None</option>
+      </select>
+    </label>
+    <label>VAD
+      <select id="vad">
+        <option value="silero">Silero</option>
+        <option value="webrtc">WebRTC</option>
+      </select>
+    </label>
+    <label>Talk mode
+      <select id="mode">
+        <option value="hold">Hold to Talk</option>
+        <option value="click">Click to Talk</option>
+      </select>
+    </label>
+    <label>TTS voice <select id="voice"></select></label>
+    <label>LLM model <input id="model" value="gpt-4o-mini" size="13" /></label>
+  </div>
+
+  <div class="row">
+    <label>Speed <span id="spdv">1.0x</span>
+      <input id="speed" type="range" min="0.5" max="2" step="0.1" value="1" />
+    </label>
+    <label>Mic gate <span id="gatev">0.008</span>
+      <input id="gate" type="range" min="0" max="0.05" step="0.001" value="0.008" />
+    </label>
+    <label>End silence <span id="silv">0.8s</span>
+      <input id="silence" type="range" min="0.4" max="2" step="0.1" value="0.8" />
+    </label>
+    <button class="btn" id="clear">Clear conversation</button>
+  </div>
+
+  <details>
+    <summary>Speech Injections</summary>
+    <div class="markers" id="markers"></div>
+    <div class="row" style="margin-top:10px">
+      <label>Custom <input id="custom" placeholder="e.g. you know" /></label>
+      <label>Position
+        <select id="pos">
+          <option value="disabled">Disabled</option>
+          <option value="start">Start of response</option>
+          <option value="random">Random in response</option>
+        </select>
+      </label>
+    </div>
+  </details>
+
+  <details>
+    <summary>System Prompt</summary>
+    <textarea id="sysprompt">You are a helpful voice assistant. Keep responses concise and conversational.</textarea>
+  </details>
+</div></footer>
+
+<script>
+const $ = id => document.getElementById(id);
+const MARKERS = ["uhh","umm","hmm","ohh","ehm","cough","laugh","sigh"];
+let ws, recording = false, micCtx, srcNode, procNode, stream, playCtx, playAt = 0;
+
+// --- build markers UI ---
+MARKERS.forEach(m => {
+  const l = document.createElement("label");
+  l.innerHTML = `<input type="checkbox" value="${m}">${m}`;
+  $("markers").appendChild(l);
+});
+
+function setState(s){ $("state").textContent = s; }
+function addTurn(cls, text){
+  const d = document.createElement("div");
+  d.className = "turn " + cls; d.textContent = text;
+  $("log").appendChild(d); $("log").scrollTop = $("log").scrollHeight;
+  return d;
+}
+let curAsst = null, liveUserEl = null;
+
+// --- WebSocket ---
+function connect(){
+  const proto = location.protocol === "https:" ? "wss" : "ws";
+  ws = new WebSocket(`${proto}://${location.host}/ws`);
+  ws.binaryType = "arraybuffer";
+  ws.onopen = () => { $("dot").classList.add("on"); setState("idle"); $("talk").disabled = false; sendConfig(); };
+  ws.onclose = () => { $("dot").classList.remove("on"); setState("disconnected"); $("talk").disabled = true; setTimeout(connect, 1500); };
+  ws.onmessage = onMessage;
+  setInterval(() => ws.readyState === 1 && ws.send(JSON.stringify({type:"ping"})), 15000);
+}
+
+function onMessage(ev){
+  if (typeof ev.data !== "string"){ playWav(ev.data); return; }
+  const m = JSON.parse(ev.data);
+  if (m.type === "status"){
+    setState(callActive && m.state === "idle" ? "listening" : m.state);
+    if (callActive){
+      $("call").classList.toggle("speaking", m.state === "speaking");
+      $("call").classList.toggle("listening", m.state !== "speaking");
+    }
+    if (m.state === "no_speech"){
+      if (!callActive) addTurn("sys", "(no speech detected)");
+      else if (liveUserEl && !liveUserEl.textContent.trim()){ liveUserEl.remove(); liveUserEl = null; }
+    }
+  } else if (m.type === "partial_transcript"){
+    // live streaming transcript while the user is still talking
+    if (!liveUserEl){ liveUserEl = addTurn("user", ""); }
+    liveUserEl.textContent = m.text;
+    liveUserEl.style.opacity = "0.6";
+    $("log").scrollTop = $("log").scrollHeight;
+  } else if (m.type === "transcript"){
+    suppressAudio = false;   // new turn: its audio is welcome again
+    if (liveUserEl){ liveUserEl.textContent = m.text; liveUserEl.style.opacity = "1"; liveUserEl = null; }
+    else addTurn("user", m.text);
+    curAsst = null;
+  } else if (m.type === "response"){
+    if (m.partial){
+      if (!curAsst) curAsst = addTurn("asst", "");
+      curAsst.textContent += (curAsst.textContent ? " " : "") + m.text;
+      $("log").scrollTop = $("log").scrollHeight;
+    }
+  } else if (m.type === "error"){
+    addTurn("sys", "⚠ " + m.text);
+  } else if (m.type === "pong"){ /* keepalive */ }
+}
+
+function getConfig(){
+  const markers = [...document.querySelectorAll("#markers input:checked")].map(c => c.value);
+  const custom = $("custom").value.trim();
+  if (custom) markers.push(custom);
+  return { type:"config", voice:$("voice").value, speed:parseFloat($("speed").value),
+           markers, marker_position:$("pos").value,
+           system_prompt:$("sysprompt").value, model:$("model").value,
+           denoise:$("denoise").value, vad:$("vad").value };
+}
+function sendConfig(){ if (ws && ws.readyState === 1) ws.send(JSON.stringify(getConfig())); }
+// Browser NS only when "WebRTC (browser)" is selected; otherwise raw mic so the
+// server-side denoiser (or none) gets unprocessed audio.
+function micConstraints(){
+  return { channelCount:1, echoCancellation:true,
+           noiseSuppression: $("denoise").value === "webrtc",
+           autoGainControl:true };
+}
+["voice","speed","pos","custom","model","sysprompt","denoise","vad"].forEach(id =>
+  $(id).addEventListener("change", sendConfig));
+$("speed").addEventListener("input", () => $("spdv").textContent = $("speed").value + "x");
+$("gate").addEventListener("input", () => $("gatev").textContent = parseFloat($("gate").value).toFixed(3));
+$("silence").addEventListener("input", () => $("silv").textContent = $("silence").value + "s");
+$("markers").addEventListener("change", sendConfig);
+
+$("clear").onclick = () => { ws.send(JSON.stringify({type:"clear"})); $("log").innerHTML=""; curAsst=null; };
+
+// --- audio playback queue (sequential), interruptible for barge-in ---
+let activeSources = [], agentSpeaking = false, suppressAudio = false;
+async function playWav(buf){
+  if (suppressAudio) return;   // dropped: user barged in, awaiting the new turn
+  if (!playCtx) playCtx = new AudioContext();
+  if (playCtx.state === "suspended") await playCtx.resume();
+  const audio = await playCtx.decodeAudioData(buf.slice(0));
+  const node = playCtx.createBufferSource();
+  node.buffer = audio; node.connect(playCtx.destination);
+  const now = playCtx.currentTime;
+  if (playAt < now) playAt = now;
+  node.onended = () => {
+    activeSources = activeSources.filter(s => s !== node);
+    if (activeSources.length === 0) agentSpeaking = false;
+  };
+  activeSources.push(node);
+  agentSpeaking = true;
+  node.start(playAt); playAt += audio.duration;
+}
+function stopPlayback(){
+  for (const s of activeSources){ try { s.onended = null; s.stop(); } catch(e){} }
+  activeSources = []; playAt = 0; agentSpeaking = false;
+}
+
+// --- mic capture: send raw native-rate Int16 PCM; the SERVER resamples to
+// 16kHz with a high-quality anti-aliased resampler (soxr). Audio is ALWAYS
+// sent while recording — the RMS energy is used only for the VU meter and for
+// click-to-talk auto end-of-turn, never to drop speech.
+let hasSpeech = false, silenceMs = 0, FRAME_MS = 0, inRate = 16000;
+
+async function startMic(){
+  if (!navigator.mediaDevices || !navigator.mediaDevices.getUserMedia){
+    $("warn").style.display = "block";
+    $("warn").textContent = "Microphone unavailable. Open via localhost (use an SSH tunnel) or HTTPS — mic access needs a secure context.";
+    throw new Error("no mediaDevices");
+  }
+  stream = await navigator.mediaDevices.getUserMedia({ audio: micConstraints() });
+  micCtx = new AudioContext();               // native rate (usually 48000)
+  if (micCtx.state === "suspended") await micCtx.resume();
+  inRate = micCtx.sampleRate;
+  srcNode = micCtx.createMediaStreamSource(stream);
+  procNode = micCtx.createScriptProcessor(4096, 1, 1);
+  srcNode.connect(procNode); procNode.connect(micCtx.destination);
+  FRAME_MS = procNode.bufferSize / inRate * 1000;
+  console.log("mic capture rate:", inRate, "Hz");
+  procNode.onaudioprocess = e => {
+    if (!recording) return;
+    const f32 = e.inputBuffer.getChannelData(0);
+    let sum = 0;
+    for (let i=0;i<f32.length;i++) sum += f32[i]*f32[i];
+    const rms = Math.sqrt(sum / f32.length);
+    $("vu").style.width = Math.min(100, rms*400) + "%";
+
+    // float32 -> int16 at the native rate (no client resampling)
+    const i16 = new Int16Array(f32.length);
+    for (let i=0;i<f32.length;i++){ const s=Math.max(-1,Math.min(1,f32[i])); i16[i]=s*0x7fff; }
+    if (ws.readyState === 1) ws.send(i16.buffer);
+
+    // turn detection only (does NOT affect what is sent)
+    const gate = parseFloat($("gate").value);
+    if (rms > gate){ hasSpeech = true; silenceMs = 0; }
+    else if (hasSpeech){
+      silenceMs += FRAME_MS;
+      if ($("mode").value === "click" && silenceMs >= parseFloat($("silence").value)*1000){
+        endRec();
+      }
+    }
+  };
+}
+
+// --- Browser STT via the Web Speech API (Chrome/Edge) ---
+let recog = null, recogText = "", recogActive = false, lastInterim = "";
+const SRClass = window.SpeechRecognition || window.webkitSpeechRecognition;
+
+function startBrowserSTT(){
+  if (!SRClass){
+    $("warn").style.display = "block";
+    $("warn").textContent = "Browser STT needs Chrome or Edge (Web Speech API). Switch STT to 'Server (Whisper)' on other browsers.";
+    recording = false; $("talk").classList.remove("rec"); return;
+  }
+  recog = new SRClass();
+  recog.lang = "en-US";
+  recog.interimResults = true;
+  recog.continuous = ($("mode").value === "hold"); // hold: keep until release; click: auto-end on silence
+  recogText = ""; lastInterim = "";
+  recog.onresult = e => {
+    let interim = "";
+    for (let i=e.resultIndex; i<e.results.length; i++){
+      const t = e.results[i][0].transcript;
+      if (e.results[i].isFinal) recogText += t + " "; else interim += t;
+    }
+    lastInterim = interim;
+    setState("🎤 " + (recogText + interim).trim());
+  };
+  recog.onerror = ev => {
+    if (ev.error === "no-speech" || ev.error === "aborted") return;
+    addTurn("sys", "speech recognition: " + ev.error);
+  };
+  recog.onend = () => {
+    recogActive = false; recording = false; $("talk").classList.remove("rec");
+    const finalText = (recogText.trim() || lastInterim.trim());
+    if (finalText) ws.send(JSON.stringify({type:"text_turn", text: finalText}));
+    else setState("idle");
+  };
+  try { recog.start(); recogActive = true; }
+  catch(e){ recording = false; $("talk").classList.remove("rec"); }
+}
+
+// --- OpenAI STT via MediaRecorder (clean browser audio encoding) ---
+let mediaRecorder = null, recChunks = [], recStream = null, recMime = "audio/webm";
+
+function pickMime(){
+  const opts = ["audio/webm;codecs=opus","audio/webm","audio/mp4","audio/ogg"];
+  for (const o of opts){ if (window.MediaRecorder && MediaRecorder.isTypeSupported(o)) return o; }
+  return "";
+}
+async function startRecorder(){
+  if (!navigator.mediaDevices || !navigator.mediaDevices.getUserMedia || !window.MediaRecorder){
+    $("warn").style.display = "block";
+    $("warn").textContent = "Recording unavailable. Needs a secure context (localhost/HTTPS) and a MediaRecorder-capable browser.";
+    throw new Error("no recorder");
+  }
+  if (!recStream)  // default constraints: browser DSP is fine for cloud STT
+    recStream = await navigator.mediaDevices.getUserMedia({ audio: micConstraints() });
+  recMime = pickMime();
+  recChunks = [];
+  mediaRecorder = new MediaRecorder(recStream, recMime ? {mimeType:recMime} : undefined);
+  mediaRecorder.ondataavailable = e => { if (e.data && e.data.size) recChunks.push(e.data); };
+  mediaRecorder.onstop = async () => {
+    recording = false; $("talk").classList.remove("rec"); $("vu").style.width = "0";
+    const blob = new Blob(recChunks, {type: recMime || "audio/webm"});
+    if (blob.size < 1200){ setState("idle"); return; }   // basically nothing said
+    const fmt = recMime.includes("mp4") ? "mp4" : recMime.includes("ogg") ? "ogg" : "webm";
+    const buf = await blob.arrayBuffer();
+    ws.send(JSON.stringify({type:"audio_blob", format: fmt, engine: $("stt").value}));
+    ws.send(buf);
+    ws.send(JSON.stringify({type:"audio_done"}));
+  };
+  mediaRecorder.start();
+}
+
+async function beginRec(){
+  if (recording) return;
+  const mode = $("stt").value;
+  if (mode === "browser"){
+    recording = true; $("talk").classList.add("rec");
+    startBrowserSTT();
+    return;
+  }
+  if (mode === "openai" || mode === "local"){
+    try { await startRecorder(); } catch(e){ return; }
+    recording = true; $("talk").classList.add("rec");
+    setState("listening");
+    return;
+  }
+  // legacy server-PCM path
+  try { if (!micCtx) await startMic(); } catch(e){ return; }
+  hasSpeech = false; silenceMs = 0;
+  recording = true; $("talk").classList.add("rec");
+  ws.send(JSON.stringify({type:"start", input_rate: inRate}));
+}
+function endRec(){
+  if (!recording) return;
+  const mode = $("stt").value;
+  if (mode === "browser"){
+    $("talk").classList.remove("rec"); $("vu").style.width = "0";
+    if (recog && recogActive) recog.stop();   // onend will submit the text
+    return;
+  }
+  if (mode === "openai" || mode === "local"){
+    if (mediaRecorder && mediaRecorder.state !== "inactive") mediaRecorder.stop();  // onstop submits
+    return;
+  }
+  recording = false; $("talk").classList.remove("rec"); $("vu").style.width = "0";
+  ws.send(JSON.stringify({type:"end"}));   // always submit; server decides if empty
+}
+
+// --- talk button: hold vs click mode ---
+const talk = $("talk");
+function applyMode(){
+  talk.textContent = $("mode").value === "hold" ? "Hold to Talk" : "Click to Talk";
+}
+$("mode").onchange = applyMode; applyMode();
+
+talk.addEventListener("mousedown", () => { if ($("mode").value === "hold") beginRec(); });
+talk.addEventListener("mouseup",   () => { if ($("mode").value === "hold") endRec(); });
+talk.addEventListener("mouseleave",() => { if ($("mode").value === "hold" && recording) endRec(); });
+talk.addEventListener("touchstart", e => { e.preventDefault(); if ($("mode").value === "hold") beginRec(); });
+talk.addEventListener("touchend",   e => { e.preventDefault(); if ($("mode").value === "hold") endRec(); });
+talk.addEventListener("click", () => {
+  if ($("mode").value !== "click") return;
+  recording ? endRec() : beginRec();
+});
+
+// --- Call mode: hands-free conversation with VAD turn-taking + barge-in ---
+let callActive = false, callStream = null, callCtx = null, callAnalyser = null;
+let callRecorder = null, callChunks = [], segHasSpeech = false, silenceStart = 0, voicedRun = 0, vadTimer = null;
+
+function callEngine(){ return $("stt").value === "openai" ? "openai" : "local"; }
+
+async function startCall(){
+  try {
+    callStream = await navigator.mediaDevices.getUserMedia({ audio: micConstraints() });
+  } catch(e){
+    $("warn").style.display = "block";
+    $("warn").textContent = "Microphone unavailable — call needs a secure context (localhost/HTTPS).";
+    return;
+  }
+  callActive = true;
+  $("call").textContent = "📞 End Call"; $("call").classList.add("active");
+  $("talk").disabled = true;
+  callCtx = new AudioContext();
+  if (callCtx.state === "suspended") await callCtx.resume();
+  if (!playCtx) playCtx = new AudioContext();
+  if (playCtx.state === "suspended") await playCtx.resume();
+  const src = callCtx.createMediaStreamSource(callStream);
+  callAnalyser = callCtx.createAnalyser(); callAnalyser.fftSize = 1024;
+  src.connect(callAnalyser);
+  startSegment();
+  setState("listening");
+  vadTimer = setInterval(vadTick, 50);
+}
+
+function startSegment(){
+  if (!callActive) return;
+  segHasSpeech = false; silenceStart = 0; voicedRun = 0;
+  const mime = pickMime();
+  const fmt = mime.includes("mp4") ? "mp4" : mime.includes("ogg") ? "ogg" : "webm";
+  // tell the server a new streaming turn starts, then stream chunks as they form
+  ws.send(JSON.stringify({type:"turn_start", format: fmt, engine: callEngine()}));
+  callRecorder = new MediaRecorder(callStream, mime ? {mimeType:mime} : undefined);
+  callRecorder.ondataavailable = e => {
+    if (e.data && e.data.size && ws.readyState === 1) ws.send(e.data);   // binary chunk
+  };
+  callRecorder.onstop = () => {
+    ws.send(JSON.stringify({type:"turn_end", had_speech: segHasSpeech}));
+    if (callActive) startSegment();   // immediately re-arm for the next turn
+  };
+  callRecorder.start(350);            // emit a chunk every 350ms for live transcription
+}
+
+function vadTick(){
+  if (!callActive || !callAnalyser) return;
+  const buf = new Float32Array(callAnalyser.fftSize);
+  callAnalyser.getFloatTimeDomainData(buf);
+  let sum = 0; for (let i=0;i<buf.length;i++) sum += buf[i]*buf[i];
+  const rms = Math.sqrt(sum / buf.length);
+  $("vu").style.width = Math.min(100, rms*400) + "%";
+  const gate = parseFloat($("gate").value);
+  const now = performance.now();
+  if (rms > gate){
+    voicedRun++; silenceStart = 0; segHasSpeech = true;
+    // barge-in: the user talks over the agent -> cut it off and tell the server
+    if (agentSpeaking && voicedRun >= 3){
+      stopPlayback();
+      suppressAudio = true;
+      ws.send(JSON.stringify({type:"cancel"}));
+    }
+  } else {
+    voicedRun = 0;
+    if (segHasSpeech){
+      if (!silenceStart) silenceStart = now;
+      else if (now - silenceStart >= parseFloat($("silence").value)*1000){
+        silenceStart = 0;
+        if (callRecorder && callRecorder.state !== "inactive") callRecorder.stop(); // -> sends turn
+      }
+    }
+  }
+}
+
+function endCall(){
+  callActive = false;
+  if (vadTimer){ clearInterval(vadTimer); vadTimer = null; }
+  try { if (callRecorder && callRecorder.state !== "inactive"){ segHasSpeech = false; callRecorder.stop(); } } catch(e){}
+  if (callStream){ callStream.getTracks().forEach(t => t.stop()); callStream = null; }
+  stopPlayback();
+  if (ws && ws.readyState === 1) ws.send(JSON.stringify({type:"cancel"}));
+  $("call").textContent = "📞 Start Call";
+  $("call").classList.remove("active","listening","speaking");
+  $("talk").disabled = false; $("vu").style.width = "0";
+  setState("idle");
+}
+
+$("call").onclick = () => { callActive ? endCall() : startCall(); };
+
+// populate voices from server, fall back to a static list
+fetch("/voices").then(r => r.json()).then(d => {
+  (d.voices || []).forEach(v => { const o=document.createElement("option"); o.value=o.textContent=v; $("voice").appendChild(o); });
+}).catch(() => {
+  ["af_heart","am_adam","bf_emma"].forEach(v => { const o=document.createElement("option"); o.value=o.textContent=v; $("voice").appendChild(o); });
+});
+
+connect();
+</script>

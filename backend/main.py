@@ -1,0 +1,422 @@
+"""FastAPI server: serves the UI and runs the voice pipeline over a WebSocket.
+
+Pipeline per turn:  client PCM (noise-gated + turn-detected in the browser)
+-> faster-whisper STT (with Silero vad_filter) -> OpenAI-compatible LLM
+(streamed by sentence) -> Kokoro TTS -> audio back.
+
+Turn boundaries are decided by the client (button release, or client-side
+silence detection in click-to-talk mode); the server processes a turn only on
+an explicit `end` message. Blocking model inference runs in worker threads so
+the event loop stays free.
+"""
+import asyncio
+import json
+import os
+import time
+
+import numpy as np
+from fastapi import FastAPI, WebSocket, WebSocketDisconnect
+from fastapi.middleware.cors import CORSMiddleware
+from fastapi.responses import FileResponse
+
+import config
+import llm
+import stt
+import tts
+
+_FRONTEND = os.path.join(os.path.dirname(os.path.dirname(__file__)), "frontend")
+
+app = FastAPI(title="Voice Agent")
+app.add_middleware(
+    CORSMiddleware, allow_origins=["*"], allow_methods=["*"], allow_headers=["*"],
+)
+
+
+@app.on_event("startup")
+def _startup():
+    import torch
+    dev = "cuda" if (config.PREFER_CUDA and torch.cuda.is_available()) else "cpu"
+    print(f"[BOOT] Device: {dev} | STT={config.WHISPER_MODEL} TTS={config.TTS_MODEL}")
+    stt.load()
+    tts.load()
+    port = os.getenv("PORT", "8001")
+    print(f"[BOOT] All models loaded. Open http://localhost:{port}")
+
+
+@app.get("/")
+def index():
+    return FileResponse(os.path.join(_FRONTEND, "index.html"))
+
+
+@app.get("/voices")
+def voices():
+    return {"voices": config.KOKORO_VOICES}
+
+
+@app.get("/last_turn.wav")
+def last_turn():
+    """Debug: play back exactly what the server received for the last turn
+    (16kHz, post-resample). Open this URL after speaking to verify the mic."""
+    path = os.path.join(config.MODELS_DIR, "last_turn.wav")
+    if os.path.exists(path):
+        return FileResponse(path, media_type="audio/wav")
+    return {"error": "no turn captured yet"}
+
+
+class Session:
+    """Per-connection mutable state."""
+
+    def __init__(self):
+        self.voice = config.TTS_VOICE
+        self.speed = config.TTS_SPEED
+        self.markers = []
+        self.marker_position = "disabled"
+        self.system_prompt = config.SYSTEM_PROMPT
+        self.model = config.OPENAI_MODEL
+        self.denoise_engine = config.NOISE_SUPPRESSION
+        self.vad_engine = config.VAD_ENGINE
+        self.history = []                 # [{role, content}, ...]
+        self.pcm = bytearray()            # raw int16 PCM at input_rate, current turn
+        self.input_rate = config.STT_SAMPLE_RATE  # client's actual capture rate
+        self.filebuf = bytearray()        # complete audio file (blob STT modes)
+        self.blob_format = "webm"
+        self.blob_engine = "local"        # "local" (faster-whisper) | "openai"
+        self.receiving_blob = False
+        self.gen = 0                      # turn generation; bumping aborts the running response
+        # --- live streaming transcription (call mode) ---
+        self.live_active = False
+        self.live_buf = bytearray()
+        self.live_format = "webm"
+        self.live_engine = "local"
+        self.live_turn = 0                # increments per turn; stale interims are dropped
+        self.last_interim = 0.0
+        self.interim_busy = False
+
+    def bump_gen(self) -> int:
+        self.gen += 1
+        return self.gen
+
+    def apply_config(self, msg: dict):
+        self.voice = msg.get("voice", self.voice)
+        self.speed = float(msg.get("speed", self.speed))
+        self.markers = msg.get("markers", self.markers)
+        self.marker_position = msg.get("marker_position", self.marker_position)
+        self.system_prompt = msg.get("system_prompt", self.system_prompt)
+        self.model = msg.get("model", self.model)
+        self.denoise_engine = msg.get("denoise", self.denoise_engine)
+        self.vad_engine = msg.get("vad", self.vad_engine)
+        if msg.get("input_rate"):
+            self.input_rate = int(msg["input_rate"])
+
+    def take_audio(self) -> np.ndarray:
+        """Decode the buffered turn and resample to 16kHz with a proper
+        anti-aliased resampler (soxr). The client sends raw native-rate PCM."""
+        audio = np.frombuffer(bytes(self.pcm), dtype=np.int16).astype(np.float32) / 32768.0
+        self.pcm = bytearray()
+        if audio.size and self.input_rate != config.STT_SAMPLE_RATE:
+            import soxr
+            audio = soxr.resample(audio, self.input_rate, config.STT_SAMPLE_RATE)
+        return audio
+
+
+async def _send_json(ws, **kw):
+    await ws.send_text(json.dumps(kw))
+
+
+async def _status(ws, state):
+    await _send_json(ws, type="status", state=state)
+
+
+async def _run(coro):
+    """Wrapper for background tasks so exceptions are logged, not swallowed."""
+    try:
+        await coro
+    except Exception as e:
+        print(f"[TASK] error: {e}", flush=True)
+
+
+async def process_turn(ws: WebSocket, sess: Session, my_gen: int):
+    """Server-side STT path: transcribe the buffered audio, then respond."""
+    audio = sess.take_audio()
+    await _status(ws, "processing")
+
+    # --- diagnostics: what did the server actually receive? ---
+    dur = audio.size / config.STT_SAMPLE_RATE
+    rms = float(np.sqrt(np.mean(audio ** 2))) if audio.size else 0.0
+    peak = float(np.max(np.abs(audio))) if audio.size else 0.0
+    print(f"[TURN] in_rate={sess.input_rate}  audio: {dur:.2f}s  samples={audio.size}  "
+          f"rms={rms:.4f}  peak={peak:.3f}", flush=True)
+    if config.SAVE_LAST_TURN and audio.size:
+        try:
+            import soundfile as sf
+            sf.write(os.path.join(config.MODELS_DIR, "last_turn.wav"),
+                     audio, config.STT_SAMPLE_RATE, subtype="PCM_16")
+        except Exception as e:
+            print(f"[TURN] save failed: {e}", flush=True)
+
+    transcript = await asyncio.to_thread(stt.transcribe, audio)
+    print(f"[STT] transcript: {transcript!r}", flush=True)
+    if sess.gen != my_gen:
+        return
+    if not transcript:
+        await _send_json(ws, type="status", state="no_speech")
+        await _status(ws, "idle")
+        return
+    await respond(ws, sess, transcript, my_gen)
+
+
+async def process_blob_turn(ws: WebSocket, sess: Session, my_gen: int):
+    """A complete recorded audio file (MediaRecorder) was streamed in. Transcribe
+    it with the selected engine — local faster-whisper (free) or OpenAI (paid) —
+    then respond."""
+    data = bytes(sess.filebuf)
+    sess.filebuf = bytearray()
+    engine = sess.blob_engine
+    await _status(ws, "processing")
+    print(f"[{engine.upper()}-STT] received {len(data)} bytes ({sess.blob_format})", flush=True)
+    if len(data) < 1200:                # too small to contain speech
+        await _send_json(ws, type="status", state="no_speech")
+        await _status(ws, "idle")
+        return
+    if config.SAVE_LAST_TURN:
+        try:
+            with open(os.path.join(config.MODELS_DIR, "last_turn." + sess.blob_format), "wb") as f:
+                f.write(data)
+        except Exception:
+            pass
+    fn = stt.transcribe_bytes_openai if engine == "openai" else stt.transcribe_bytes_local
+    try:
+        transcript = await asyncio.to_thread(
+            fn, data, sess.blob_format, sess.denoise_engine, sess.vad_engine)
+    except Exception as e:
+        await _send_json(ws, type="error", text=f"STT failed: {e}")
+        await _status(ws, "idle")
+        return
+    print(f"[{engine.upper()}-STT] transcript: {transcript!r}", flush=True)
+    if sess.gen != my_gen:
+        return
+    if not transcript:
+        await _send_json(ws, type="status", state="no_speech")
+        await _status(ws, "idle")
+        return
+    await respond(ws, sess, transcript, my_gen)
+
+
+async def live_interim(ws: WebSocket, sess: Session, my_turn: int):
+    """Transcribe the audio accumulated so far for the current live turn and push
+    a partial transcript to the client. Always uses the fast local model (free),
+    even when the final transcription uses OpenAI."""
+    sess.interim_busy = True
+    try:
+        data = bytes(sess.live_buf)
+        if len(data) < 1500:
+            return
+        text = await asyncio.to_thread(
+            stt.transcribe_bytes_local, data, sess.live_format,
+            sess.denoise_engine, sess.vad_engine)
+        if text and sess.live_turn == my_turn:   # still the same turn
+            await _send_json(ws, type="partial_transcript", text=text)
+    except Exception as e:
+        print(f"[LIVE] interim error: {e}", flush=True)
+    finally:
+        sess.interim_busy = False
+
+
+async def finalize_live(ws: WebSocket, sess: Session, data: bytes, fmt: str,
+                        engine: str, my_gen: int):
+    """End of a live turn: transcribe the full utterance and run the reply."""
+    await _status(ws, "processing")
+    if len(data) < 1500:
+        await _send_json(ws, type="status", state="no_speech")
+        if sess.gen == my_gen:
+            await _status(ws, "idle")
+        return
+    if config.SAVE_LAST_TURN:
+        try:
+            with open(os.path.join(config.MODELS_DIR, "last_turn." + fmt), "wb") as f:
+                f.write(data)
+        except Exception:
+            pass
+    fn = stt.transcribe_bytes_openai if engine == "openai" else stt.transcribe_bytes_local
+    try:
+        transcript = await asyncio.to_thread(
+            fn, data, fmt, sess.denoise_engine, sess.vad_engine)
+    except Exception as e:
+        await _send_json(ws, type="error", text=f"STT failed: {e}")
+        if sess.gen == my_gen:
+            await _status(ws, "idle")
+        return
+    print(f"[LIVE-{engine.upper()}] final: {transcript!r}", flush=True)
+    if sess.gen != my_gen:
+        return
+    if not transcript:
+        await _send_json(ws, type="status", state="no_speech")
+        await _status(ws, "idle")
+        return
+    await respond(ws, sess, transcript, my_gen)
+
+
+async def respond(ws: WebSocket, sess: Session, transcript: str, my_gen: int):
+    """Given a user transcript, stream the LLM response sentence-by-sentence and
+    synthesize each with TTS. Aborts immediately if `sess.gen` advances past
+    `my_gen` (a new turn started, or the user barged in and sent `cancel`)."""
+    transcript = (transcript or "").strip()
+    if not transcript:
+        if sess.gen == my_gen:
+            await _status(ws, "idle")
+        return
+    await _send_json(ws, type="transcript", text=transcript)
+
+    # Stream LLM sentences via a thread -> asyncio queue.
+    loop = asyncio.get_running_loop()
+    queue: asyncio.Queue = asyncio.Queue()
+
+    def produce():
+        try:
+            for s in llm.stream_sentences(
+                transcript, sess.history, sess.system_prompt, sess.model
+            ):
+                loop.call_soon_threadsafe(queue.put_nowait, s)
+        except Exception as e:  # surface API errors to the client
+            loop.call_soon_threadsafe(queue.put_nowait, {"error": str(e)})
+        finally:
+            loop.call_soon_threadsafe(queue.put_nowait, None)
+
+    loop.run_in_executor(None, produce)
+
+    await _status(ws, "speaking")
+    full_response = []
+    idx = 0
+    aborted = False
+    while True:
+        item = await queue.get()
+        if item is None:
+            break
+        if sess.gen != my_gen:        # interrupted (barge-in / new turn)
+            aborted = True
+            break
+        if isinstance(item, dict) and "error" in item:
+            await _send_json(ws, type="error", text=item["error"])
+            break
+        sentence = item
+        full_response.append(sentence)
+        await _send_json(ws, type="response", text=sentence, partial=True)
+        # marker position: only first sentence gets "start"; "random" applies always
+        pos = sess.marker_position
+        if idx > 0 and pos == "start":
+            pos = "disabled"
+        wav = await asyncio.to_thread(
+            tts.synthesize, sentence, sess.voice, sess.speed, sess.markers, pos,
+        )
+        if sess.gen != my_gen:        # interrupted during synthesis
+            aborted = True
+            break
+        if wav:
+            await ws.send_bytes(wav)
+        idx += 1
+
+    response_text = " ".join(full_response).strip()
+    if response_text:
+        sess.history.append({"role": "user", "content": transcript})
+        sess.history.append({"role": "assistant", "content": response_text})
+    if not aborted and sess.gen == my_gen:
+        if response_text:
+            await _send_json(ws, type="response", text=response_text, partial=False)
+        await _status(ws, "idle")
+
+
+@app.websocket("/ws")
+async def websocket_endpoint(ws: WebSocket):
+    await ws.accept()
+    sess = Session()
+    await _status(ws, "idle")
+    try:
+        while True:
+            msg = await ws.receive()
+            if msg["type"] == "websocket.disconnect":
+                break
+
+            if msg.get("bytes") is not None:
+                if sess.live_active:
+                    # streaming call turn: accumulate and transcribe incrementally
+                    sess.live_buf.extend(msg["bytes"])
+                    now = time.monotonic()
+                    if (not sess.interim_busy
+                            and now - sess.last_interim >= config.LIVE_INTERIM_INTERVAL):
+                        sess.last_interim = now
+                        asyncio.create_task(_run(live_interim(ws, sess, sess.live_turn)))
+                elif sess.receiving_blob:
+                    # complete encoded audio file (push-to-talk blob STT mode)
+                    sess.filebuf.extend(msg["bytes"])
+                else:
+                    # raw int16 PCM at the client's native rate (legacy Whisper mode)
+                    sess.pcm.extend(msg["bytes"])
+                continue
+
+            text = msg.get("text")
+            if not text:
+                continue
+            data = json.loads(text)
+            mtype = data.get("type")
+            if mtype == "config":
+                sess.apply_config(data)
+            elif mtype == "start":
+                if data.get("input_rate"):
+                    sess.input_rate = int(data["input_rate"])
+                sess.take_audio()  # clear any stale buffer
+                await _status(ws, "listening")
+            elif mtype == "end":
+                # push-to-talk release: process whatever we have
+                if len(sess.pcm) > 0:
+                    asyncio.create_task(_run(process_turn(ws, sess, sess.bump_gen())))
+                else:
+                    await _status(ws, "idle")
+            elif mtype == "text_turn":
+                # browser-side STT (Web Speech API): transcript arrives as text,
+                # skip server STT entirely and go straight to the LLM + TTS.
+                print(f"[BROWSER-STT] transcript: {data.get('text','')!r}", flush=True)
+                my_gen = sess.bump_gen()
+                await _status(ws, "processing")
+                asyncio.create_task(_run(respond(ws, sess, data.get("text", ""), my_gen)))
+            elif mtype == "audio_blob":
+                # blob STT mode: a complete recorded file is about to stream in.
+                sess.receiving_blob = True
+                sess.filebuf = bytearray()
+                sess.blob_format = data.get("format", "webm")
+                sess.blob_engine = data.get("engine", "local")
+                await _status(ws, "listening")
+            elif mtype == "audio_done":
+                sess.receiving_blob = False
+                # Run as a background task so the receive loop stays free to
+                # process a `cancel` (barge-in) while we transcribe/respond.
+                asyncio.create_task(_run(process_blob_turn(ws, sess, sess.bump_gen())))
+            elif mtype == "turn_start":
+                # call mode: a streaming turn begins; chunks arrive as binary and
+                # we transcribe incrementally for live partial transcripts.
+                sess.live_active = True
+                sess.live_buf = bytearray()
+                sess.live_turn += 1
+                sess.last_interim = time.monotonic()
+                sess.live_format = data.get("format", "webm")
+                sess.live_engine = data.get("engine", "local")
+                await _status(ws, "listening")
+            elif mtype == "turn_end":
+                sess.live_active = False
+                live_data = bytes(sess.live_buf)
+                sess.live_buf = bytearray()
+                if data.get("had_speech", True):
+                    asyncio.create_task(_run(finalize_live(
+                        ws, sess, live_data, sess.live_format, sess.live_engine,
+                        sess.bump_gen())))
+            elif mtype == "cancel":
+                # barge-in: invalidate the running response so it stops sending TTS
+                sess.bump_gen()
+                await _status(ws, "listening")
+            elif mtype == "clear":
+                sess.history = []
+            elif mtype == "ping":
+                await _send_json(ws, type="pong")
+    except WebSocketDisconnect:
+        pass
+    except Exception as e:
+        print(f"[WS] error: {e}")
