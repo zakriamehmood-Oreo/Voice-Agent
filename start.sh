@@ -38,4 +38,9 @@ fi
 
 echo "Starting Voice Agent on ${SCHEME}://0.0.0.0:${PORT} ..."
 cd backend
-exec uvicorn main:app --host 0.0.0.0 --port "${PORT}" --reload "${TLS_ARGS[@]}"
+# --reload (file watcher) by default for local dev; set RELOAD=0 for the
+# systemd service so it runs a single stable worker.
+ARGS=(main:app --host 0.0.0.0 --port "${PORT}")
+[ "${RELOAD:-1}" = "1" ] && ARGS+=(--reload)
+ARGS+=("${TLS_ARGS[@]}")
+exec uvicorn "${ARGS[@]}"

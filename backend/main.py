@@ -91,6 +91,12 @@ class Session:
         self.live_turn = 0                # increments per turn; stale interims are dropped
         self.last_interim = 0.0
         self.interim_busy = False
+        # --- Deepgram streaming (call mode, engine=deepgram) ---
+        self.dg_ws = None                 # websocket to Deepgram
+        self.dg_reader = None             # background reader task
+        self.dg_active = False
+        self.dg_utt = []                  # finalized segments of the in-progress utterance
+        self.dg_rate = 48000
 
     def bump_gen(self) -> int:
         self.gen += 1
@@ -133,6 +139,108 @@ async def _run(coro):
         await coro
     except Exception as e:
         print(f"[TASK] error: {e}", flush=True)
+
+
+def _stt_fn(engine: str):
+    """Map a blob STT engine name to its transcription function."""
+    return {
+        "openai": stt.transcribe_bytes_openai,
+        "deepgram": stt.transcribe_bytes_deepgram,
+    }.get(engine, stt.transcribe_bytes_local)
+
+
+# ----------------------------- Deepgram live streaming -----------------------
+async def dg_open(ws: WebSocket, sess: Session, sample_rate: int,
+                  model: str = None, endpointing_ms: int = None):
+    """Open a streaming connection to Deepgram. Deepgram handles interim results,
+    endpointing (turn detection), and is noise-robust — so no server denoise/VAD
+    or local interim is used on this path. `model` and `endpointing_ms` are
+    settable per call from the UI."""
+    import urllib.parse
+    import websockets
+
+    if not config.DEEPGRAM_API_KEY:
+        await _send_json(ws, type="error", text="DEEPGRAM_API_KEY not set in .env")
+        return
+    model = model or config.DEEPGRAM_MODEL
+    ep = int(endpointing_ms) if endpointing_ms else config.DG_ENDPOINTING_MS
+    ep = max(100, min(ep, 5000))
+    utt = max(1000, ep)  # utterance_end_ms must be >= 1000 and >= endpointing
+    print(f"[DG-STREAM] model={model} endpointing={ep}ms", flush=True)
+    params = {
+        "model": model, "language": "en", "encoding": "linear16",
+        "sample_rate": str(sample_rate), "channels": "1", "interim_results": "true",
+        "smart_format": "true", "punctuate": "true",
+        "endpointing": str(ep),
+        "utterance_end_ms": str(utt), "vad_events": "true",
+    }
+    url = "wss://api.deepgram.com/v1/listen?" + urllib.parse.urlencode(params)
+    sess.dg_utt = []
+    sess.dg_ws = await websockets.connect(
+        url, additional_headers={"Authorization": f"Token {config.DEEPGRAM_API_KEY}"},
+        max_size=None,
+    )
+    sess.dg_active = True
+    sess.dg_reader = asyncio.create_task(_run(dg_reader(ws, sess)))
+    print(f"[DG-STREAM] connected (sample_rate={sample_rate})", flush=True)
+
+
+async def dg_reader(ws: WebSocket, sess: Session):
+    """Consume Deepgram messages: push interim partials, and finalize a turn on
+    Deepgram's endpoint (speech_final / UtteranceEnd)."""
+    dg = sess.dg_ws
+    try:
+        async for raw in dg:
+            m = json.loads(raw)
+            t = m.get("type")
+            if t == "Results":
+                alt = m["channel"]["alternatives"][0]
+                txt = (alt.get("transcript") or "").strip()
+                if m.get("is_final"):
+                    if txt:
+                        sess.dg_utt.append(txt)
+                    interim = ""
+                else:
+                    interim = txt
+                view = " ".join(sess.dg_utt + ([interim] if interim else [])).strip()
+                if view:
+                    await _send_json(ws, type="partial_transcript", text=view)
+                if m.get("speech_final"):
+                    await _dg_finalize(ws, sess)
+            elif t == "UtteranceEnd":
+                await _dg_finalize(ws, sess)
+    except Exception as e:
+        print(f"[DG-STREAM] reader ended: {e}", flush=True)
+    finally:
+        sess.dg_active = False
+
+
+async def _dg_finalize(ws: WebSocket, sess: Session):
+    transcript = " ".join(sess.dg_utt).strip()
+    sess.dg_utt = []
+    if not transcript:
+        return
+    print(f"[DG-STREAM] utterance: {transcript!r}", flush=True)
+    my_gen = sess.bump_gen()
+    # respond in the background so the reader keeps consuming Deepgram messages
+    asyncio.create_task(_run(respond(ws, sess, transcript, my_gen)))
+
+
+async def dg_close(sess: Session):
+    sess.dg_active = False
+    if sess.dg_ws is not None:
+        try:
+            await sess.dg_ws.send(json.dumps({"type": "CloseStream"}))
+        except Exception:
+            pass
+        try:
+            await sess.dg_ws.close()
+        except Exception:
+            pass
+    sess.dg_ws = None
+    if sess.dg_reader is not None:
+        sess.dg_reader.cancel()
+        sess.dg_reader = None
 
 
 async def process_turn(ws: WebSocket, sess: Session, my_gen: int):
@@ -184,7 +292,7 @@ async def process_blob_turn(ws: WebSocket, sess: Session, my_gen: int):
                 f.write(data)
         except Exception:
             pass
-    fn = stt.transcribe_bytes_openai if engine == "openai" else stt.transcribe_bytes_local
+    fn = _stt_fn(engine)
     try:
         transcript = await asyncio.to_thread(
             fn, data, sess.blob_format, sess.denoise_engine, sess.vad_engine)
@@ -237,7 +345,7 @@ async def finalize_live(ws: WebSocket, sess: Session, data: bytes, fmt: str,
                 f.write(data)
         except Exception:
             pass
-    fn = stt.transcribe_bytes_openai if engine == "openai" else stt.transcribe_bytes_local
+    fn = _stt_fn(engine)
     try:
         transcript = await asyncio.to_thread(
             fn, data, fmt, sess.denoise_engine, sess.vad_engine)
@@ -337,7 +445,13 @@ async def websocket_endpoint(ws: WebSocket):
                 break
 
             if msg.get("bytes") is not None:
-                if sess.live_active:
+                if sess.dg_active and sess.dg_ws is not None:
+                    # Deepgram streaming: relay raw PCM straight to Deepgram
+                    try:
+                        await sess.dg_ws.send(msg["bytes"])
+                    except Exception:
+                        pass
+                elif sess.live_active:
                     # streaming call turn: accumulate and transcribe incrementally
                     sess.live_buf.extend(msg["bytes"])
                     now = time.monotonic()
@@ -408,6 +522,15 @@ async def websocket_endpoint(ws: WebSocket):
                     asyncio.create_task(_run(finalize_live(
                         ws, sess, live_data, sess.live_format, sess.live_engine,
                         sess.bump_gen())))
+            elif mtype == "dg_start":
+                # begin a Deepgram live-streaming session (whole call)
+                sess.dg_rate = int(data.get("sample_rate", 48000))
+                await dg_open(ws, sess, sess.dg_rate,
+                              data.get("model"), data.get("endpointing"))
+                await _status(ws, "listening")
+            elif mtype == "dg_stop":
+                await dg_close(sess)
+                await _status(ws, "idle")
             elif mtype == "cancel":
                 # barge-in: invalidate the running response so it stops sending TTS
                 sess.bump_gen()
@@ -420,3 +543,5 @@ async def websocket_endpoint(ws: WebSocket):
         pass
     except Exception as e:
         print(f"[WS] error: {e}")
+    finally:
+        await dg_close(sess)

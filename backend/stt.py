@@ -218,6 +218,61 @@ def transcribe_bytes_openai(data: bytes, fmt: str = "webm",
     return (getattr(resp, "text", "") or "").strip()
 
 
+_DG_CONTENT_TYPE = {"webm": "audio/webm", "ogg": "audio/ogg",
+                    "mp4": "audio/mp4", "wav": "audio/wav", "flac": "audio/flac"}
+
+
+_dg_client = None
+
+
+def _deepgram_client():
+    """A persistent keep-alive HTTP client so we don't re-handshake TLS (and pay
+    the multi-second cold-start) on every turn."""
+    global _dg_client
+    if _dg_client is None:
+        import httpx
+        _dg_client = httpx.Client(
+            base_url="https://api.deepgram.com",
+            headers={"Authorization": f"Token {config.DEEPGRAM_API_KEY}"},
+            limits=httpx.Limits(max_keepalive_connections=4, keepalive_expiry=300),
+            timeout=30.0,
+        )
+    return _dg_client
+
+
+def transcribe_bytes_deepgram(data: bytes, fmt: str = "webm",
+                              denoise_engine: str = "none",
+                              vad_engine: str = "silero", model: str = None) -> str:
+    """Transcribe via Deepgram's prerecorded REST API over a persistent
+    connection. Deepgram denoises internally, so we skip server-side denoise and
+    upload the small compressed file directly (lower latency); if a server
+    denoiser IS requested we re-encode to FLAC (lossless, ~half the size of WAV)
+    to keep the upload small."""
+    if not config.DEEPGRAM_API_KEY:
+        raise RuntimeError("DEEPGRAM_API_KEY not set in .env")
+    model = model or config.DEEPGRAM_MODEL
+
+    if denoise_engine in (None, "none", "webrtc"):
+        payload, ctype = data, _DG_CONTENT_TYPE.get(fmt, "audio/webm")
+    else:
+        import soundfile as sf
+        a16 = denoise(_decode(data), denoise_engine)
+        buf = io.BytesIO()
+        sf.write(buf, a16, SR, format="FLAC")
+        payload, ctype = buf.getvalue(), "audio/flac"
+
+    r = _deepgram_client().post(
+        "/v1/listen",
+        params={"model": model, "smart_format": "true", "punctuate": "true",
+                "language": "en"},
+        headers={"Content-Type": ctype},
+        content=payload,
+    )
+    r.raise_for_status()
+    j = r.json()
+    return (j["results"]["channels"][0]["alternatives"][0]["transcript"] or "").strip()
+
+
 # Legacy raw-PCM path (push-to-talk "Server PCM" mode), kept for completeness.
 def transcribe(audio_f32: np.ndarray) -> str:
     return transcribe_array(np.asarray(audio_f32, dtype=np.float32), "silero")

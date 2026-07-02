@@ -112,6 +112,7 @@
     <label>STT engine
       <select id="stt">
         <option value="local">Local Whisper (free)</option>
+        <option value="deepgram">Deepgram (accurate, paid)</option>
         <option value="openai">OpenAI (accurate, paid)</option>
         <option value="browser">Browser (free, Chrome)</option>
       </select>
@@ -128,6 +129,15 @@
       <select id="vad">
         <option value="silero">Silero</option>
         <option value="webrtc">WebRTC</option>
+      </select>
+    </label>
+    <label>Deepgram model
+      <select id="dgmodel">
+        <option value="nova-3">nova-3</option>
+        <option value="nova-3-general">nova-3-general</option>
+        <option value="nova-2">nova-2</option>
+        <option value="nova-2-phonecall">nova-2-phonecall</option>
+        <option value="nova-2-meeting">nova-2-meeting</option>
       </select>
     </label>
     <label>Talk mode
@@ -264,6 +274,26 @@ $("speed").addEventListener("input", () => $("spdv").textContent = $("speed").va
 $("gate").addEventListener("input", () => $("gatev").textContent = parseFloat($("gate").value).toFixed(3));
 $("silence").addEventListener("input", () => $("silv").textContent = $("silence").value + "s");
 $("markers").addEventListener("change", sendConfig);
+
+// Deepgram does its own noise-robustness + VAD, so grey those out when it's
+// selected. The Deepgram model selector is only relevant for Deepgram. The
+// "End silence" slider stays active for both: for local/openai it's the client
+// turn timer, for Deepgram it's the endpointing value (pause that ends a turn).
+function setDisabled(id, off){
+  $(id).disabled = off;
+  const lbl = $(id).closest("label"); if (lbl) lbl.style.opacity = off ? "0.4" : "1";
+}
+function updateSttUI(){
+  const dg = $("stt").value === "deepgram";
+  setDisabled("denoise", dg);
+  setDisabled("vad", dg);
+  setDisabled("dgmodel", !dg);   // only usable for Deepgram
+  // relabel the shared silence slider so its meaning is clear per engine
+  const silLbl = $("silence").closest("label");
+  if (silLbl) silLbl.firstChild.textContent = dg ? "DG endpointing " : "End silence ";
+}
+$("stt").addEventListener("change", () => { updateSttUI(); sendConfig(); });
+updateSttUI();
 
 $("clear").onclick = () => { ws.send(JSON.stringify({type:"clear"})); $("log").innerHTML=""; curAsst=null; };
 
@@ -416,7 +446,7 @@ async function beginRec(){
     startBrowserSTT();
     return;
   }
-  if (mode === "openai" || mode === "local"){
+  if (mode === "openai" || mode === "local" || mode === "deepgram"){
     try { await startRecorder(); } catch(e){ return; }
     recording = true; $("talk").classList.add("rec");
     setState("listening");
@@ -436,7 +466,7 @@ function endRec(){
     if (recog && recogActive) recog.stop();   // onend will submit the text
     return;
   }
-  if (mode === "openai" || mode === "local"){
+  if (mode === "openai" || mode === "local" || mode === "deepgram"){
     if (mediaRecorder && mediaRecorder.state !== "inactive") mediaRecorder.stop();  // onstop submits
     return;
   }
@@ -464,8 +494,9 @@ talk.addEventListener("click", () => {
 // --- Call mode: hands-free conversation with VAD turn-taking + barge-in ---
 let callActive = false, callStream = null, callCtx = null, callAnalyser = null;
 let callRecorder = null, callChunks = [], segHasSpeech = false, silenceStart = 0, voicedRun = 0, vadTimer = null;
+let dgProc = null, dgMode = false;   // Deepgram raw-PCM streaming path
 
-function callEngine(){ return $("stt").value === "openai" ? "openai" : "local"; }
+function callEngine(){ const v=$("stt").value; return (v==="openai"||v==="deepgram"||v==="local")?v:"local"; }
 
 async function startCall(){
   try {
@@ -482,12 +513,85 @@ async function startCall(){
   if (callCtx.state === "suspended") await callCtx.resume();
   if (!playCtx) playCtx = new AudioContext();
   if (playCtx.state === "suspended") await playCtx.resume();
+  setState("listening");
+
+  dgMode = (callEngine() === "deepgram");
+  if (dgMode){
+    // Deepgram live streaming: send raw PCM; Deepgram does interim + endpointing.
+    ws.send(JSON.stringify({type:"dg_start", sample_rate: callCtx.sampleRate,
+      model: $("dgmodel").value,
+      endpointing: Math.round(parseFloat($("silence").value) * 1000)}));
+    const src = callCtx.createMediaStreamSource(callStream);
+    await startPcmCapture(src);   // AudioWorklet (glitch-free), falls back to ScriptProcessor
+    return;
+  }
+
+  // local / openai: MediaRecorder chunks + our own VAD endpointing
   const src = callCtx.createMediaStreamSource(callStream);
   callAnalyser = callCtx.createAnalyser(); callAnalyser.fftSize = 1024;
   src.connect(callAnalyser);
   startSegment();
-  setState("listening");
   vadTimer = setInterval(vadTick, 50);
+}
+
+// Handle one Int16 PCM chunk: VU + barge-in + relay to server (→ Deepgram).
+function onPcmChunk(i16){
+  if (!callActive || !dgMode) return;
+  let sum = 0; for (let i=0;i<i16.length;i++){ const v = i16[i] / 32768; sum += v*v; }
+  const rms = Math.sqrt(sum / i16.length);
+  $("vu").style.width = Math.min(100, rms*400) + "%";
+  if (rms > parseFloat($("gate").value)){
+    voicedRun++;
+    if (agentSpeaking && voicedRun >= 3){ stopPlayback(); suppressAudio = true; ws.send(JSON.stringify({type:"cancel"})); }
+  } else voicedRun = 0;
+  if (ws.readyState === 1) ws.send(i16.buffer);
+}
+
+// AudioWorklet runs on the audio thread → no dropouts from main-thread jank
+// (TTS playback / DOM updates), which is what garbled Deepgram's input.
+const PCM_WORKLET = `
+class PCMProc extends AudioWorkletProcessor {
+  constructor(){ super(); this._buf = new Int16Array(2048); this._n = 0; }
+  process(inputs){
+    const ch = inputs[0] && inputs[0][0];
+    if (ch){
+      for (let i=0;i<ch.length;i++){
+        let s = ch[i]; s = s<-1?-1:s>1?1:s;
+        this._buf[this._n++] = s * 0x7fff;
+        if (this._n === this._buf.length){
+          this.port.postMessage(this._buf.buffer.slice(0));
+          this._n = 0;
+        }
+      }
+    }
+    return true;
+  }
+}
+registerProcessor('pcm-proc', PCMProc);`;
+
+async function startPcmCapture(src){
+  try {
+    if (!callCtx.audioWorklet) throw new Error("no audioWorklet");
+    const url = URL.createObjectURL(new Blob([PCM_WORKLET], {type:"application/javascript"}));
+    await callCtx.audioWorklet.addModule(url);
+    const node = new AudioWorkletNode(callCtx, "pcm-proc");
+    node.port.onmessage = ev => onPcmChunk(new Int16Array(ev.data));
+    src.connect(node); node.connect(callCtx.destination);
+    dgProc = node;
+    console.log("Deepgram capture: AudioWorklet");
+  } catch(e){
+    // Fallback: ScriptProcessor (works everywhere, but can glitch under load)
+    console.log("Deepgram capture: ScriptProcessor fallback", e);
+    const proc = callCtx.createScriptProcessor(4096, 1, 1);
+    src.connect(proc); proc.connect(callCtx.destination);
+    proc.onaudioprocess = e => {
+      const f32 = e.inputBuffer.getChannelData(0);
+      const i16 = new Int16Array(f32.length);
+      for (let i=0;i<f32.length;i++){ const s=Math.max(-1,Math.min(1,f32[i])); i16[i]=s*0x7fff; }
+      onPcmChunk(i16);
+    };
+    dgProc = proc;
+  }
 }
 
 function startSegment(){
@@ -505,7 +609,7 @@ function startSegment(){
     ws.send(JSON.stringify({type:"turn_end", had_speech: segHasSpeech}));
     if (callActive) startSegment();   // immediately re-arm for the next turn
   };
-  callRecorder.start(350);            // emit a chunk every 350ms for live transcription
+  callRecorder.start(1000);           // emit a ~1s chunk for live transcription (fewer, larger packets)
 }
 
 function vadTick(){
@@ -540,6 +644,11 @@ function vadTick(){
 function endCall(){
   callActive = false;
   if (vadTimer){ clearInterval(vadTimer); vadTimer = null; }
+  if (dgMode){
+    if (dgProc){ try { if (dgProc.port) dgProc.port.onmessage = null; else dgProc.onaudioprocess = null; dgProc.disconnect(); } catch(e){} dgProc = null; }
+    if (ws && ws.readyState === 1) ws.send(JSON.stringify({type:"dg_stop"}));
+    dgMode = false;
+  }
   try { if (callRecorder && callRecorder.state !== "inactive"){ segHasSpeech = false; callRecorder.stop(); } } catch(e){}
   if (callStream){ callStream.getTracks().forEach(t => t.stop()); callStream = null; }
   stopPlayback();

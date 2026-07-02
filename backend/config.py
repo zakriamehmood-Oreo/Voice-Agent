@@ -20,13 +20,20 @@ OPENAI_BASE_URL = os.getenv("OPENAI_BASE_URL", "https://api.openai.com/v1")
 # whisper-1 automatically if the primary model is unavailable.
 OPENAI_STT_MODEL = os.getenv("OPENAI_STT_MODEL", "gpt-4o-transcribe")
 
+# Deepgram STT (used by the "Deepgram" STT mode).
+DEEPGRAM_API_KEY = os.getenv("DEEPGRAM_API_KEY", "")
+DEEPGRAM_MODEL = os.getenv("DEEPGRAM_MODEL", "nova-3")
+# Silence (ms) before Deepgram ends a turn. Higher = fewer mid-sentence cutoffs
+# (at the cost of a bit more end-of-turn latency).
+DG_ENDPOINTING_MS = int(os.getenv("DG_ENDPOINTING_MS", "700"))
+
 # --- STT (faster-whisper / CTranslate2) ---
 # Model size: tiny.en | base.en | small.en | medium.en | distil-small.en ...
 # small.en is the accuracy/VRAM sweet spot on the T4 (~0.6 GB).
 WHISPER_MODEL = os.getenv("WHISPER_MODEL", "large-v3-turbo")
 WHISPER_COMPUTE_CUDA = os.getenv("WHISPER_COMPUTE_CUDA", "int8_float16")
 WHISPER_COMPUTE_CPU = os.getenv("WHISPER_COMPUTE_CPU", "int8")
-WHISPER_BEAM_SIZE = int(os.getenv("WHISPER_BEAM_SIZE", "1"))
+WHISPER_BEAM_SIZE = int(os.getenv("WHISPER_BEAM_SIZE", "5"))
 
 # Noise suppression: none | webrtc (browser) | rnnoise | deepfilternet
 NOISE_SUPPRESSION = os.getenv("NOISE_SUPPRESSION", "deepfilternet")
