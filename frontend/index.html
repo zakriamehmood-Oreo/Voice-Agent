@@ -146,6 +146,12 @@
         <option value="click">Click to Talk</option>
       </select>
     </label>
+    <label>TTS engine
+      <select id="ttsengine">
+        <option value="kokoro">Kokoro (local)</option>
+        <option value="deepgram">Deepgram Aura (cloud)</option>
+      </select>
+    </label>
     <label>TTS voice <select id="voice"></select></label>
     <label>LLM model <input id="model" value="gpt-4o-mini" size="13" /></label>
   </div>
@@ -258,7 +264,8 @@ function getConfig(){
   return { type:"config", voice:$("voice").value, speed:parseFloat($("speed").value),
            markers, marker_position:$("pos").value,
            system_prompt:$("sysprompt").value, model:$("model").value,
-           denoise:$("denoise").value, vad:$("vad").value };
+           denoise:$("denoise").value, vad:$("vad").value,
+           tts_engine:$("ttsengine").value };
 }
 function sendConfig(){ if (ws && ws.readyState === 1) ws.send(JSON.stringify(getConfig())); }
 // Browser NS only when "WebRTC (browser)" is selected; otherwise raw mic so the
@@ -662,11 +669,19 @@ function endCall(){
 $("call").onclick = () => { callActive ? endCall() : startCall(); };
 
 // populate voices from server, fall back to a static list
+// voice lists per TTS engine; the dropdown repopulates when the engine changes
+let VOICES = { kokoro: ["af_heart","am_adam","bf_emma"], deepgram: ["aura-2-thalia-en"] };
+function populateVoices(){
+  const list = $("ttsengine").value === "deepgram" ? VOICES.deepgram : VOICES.kokoro;
+  $("voice").innerHTML = "";
+  list.forEach(v => { const o=document.createElement("option"); o.value=o.textContent=v; $("voice").appendChild(o); });
+}
+$("ttsengine").addEventListener("change", () => { populateVoices(); sendConfig(); });
 fetch("/voices").then(r => r.json()).then(d => {
-  (d.voices || []).forEach(v => { const o=document.createElement("option"); o.value=o.textContent=v; $("voice").appendChild(o); });
-}).catch(() => {
-  ["af_heart","am_adam","bf_emma"].forEach(v => { const o=document.createElement("option"); o.value=o.textContent=v; $("voice").appendChild(o); });
-});
+  VOICES.kokoro = d.voices || VOICES.kokoro;
+  VOICES.deepgram = d.deepgram_voices || VOICES.deepgram;
+  populateVoices();
+}).catch(() => populateVoices());
 
 connect();
 </script>

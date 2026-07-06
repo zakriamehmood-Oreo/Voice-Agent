@@ -48,9 +48,19 @@ SAVE_LAST_TURN = os.getenv("SAVE_LAST_TURN", "1") == "1"
 
 # --- TTS (Kokoro / Piper) ---
 TTS_MODEL = os.getenv("TTS_MODEL", "kokoro")   # "kokoro" | "piper"
+TTS_ENGINE = os.getenv("TTS_ENGINE", "kokoro") # "kokoro" | "deepgram"
 TTS_VOICE = os.getenv("TTS_VOICE", "af_heart")
 TTS_SPEED = float(os.getenv("TTS_SPEED", "1.0"))
 TTS_SAMPLE_RATE = 24000
+
+# Deepgram Aura TTS (cloud, reuses DEEPGRAM_API_KEY). Voice == model name.
+DEEPGRAM_TTS_MODEL = os.getenv("DEEPGRAM_TTS_MODEL", "aura-2-thalia-en")
+DEEPGRAM_AURA_VOICES = [
+    "aura-2-thalia-en", "aura-2-andromeda-en", "aura-2-helena-en",
+    "aura-2-apollo-en", "aura-2-arcas-en", "aura-2-aries-en",
+    "aura-2-atlas-en", "aura-2-hera-en", "aura-2-orion-en", "aura-2-zeus-en",
+    "aura-asteria-en", "aura-luna-en", "aura-orion-en", "aura-athena-en",
+]
 
 # --- VAD (Silero) ---
 VAD_THRESHOLD = float(os.getenv("VAD_THRESHOLD", "0.5"))

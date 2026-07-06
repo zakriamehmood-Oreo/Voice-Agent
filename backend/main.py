@@ -50,7 +50,8 @@ def index():
 
 @app.get("/voices")
 def voices():
-    return {"voices": config.KOKORO_VOICES}
+    return {"voices": config.KOKORO_VOICES,
+            "deepgram_voices": config.DEEPGRAM_AURA_VOICES}
 
 
 @app.get("/last_turn.wav")
@@ -75,6 +76,7 @@ class Session:
         self.model = config.OPENAI_MODEL
         self.denoise_engine = config.NOISE_SUPPRESSION
         self.vad_engine = config.VAD_ENGINE
+        self.tts_engine = config.TTS_ENGINE
         self.history = []                 # [{role, content}, ...]
         self.pcm = bytearray()            # raw int16 PCM at input_rate, current turn
         self.input_rate = config.STT_SAMPLE_RATE  # client's actual capture rate
@@ -111,6 +113,7 @@ class Session:
         self.model = msg.get("model", self.model)
         self.denoise_engine = msg.get("denoise", self.denoise_engine)
         self.vad_engine = msg.get("vad", self.vad_engine)
+        self.tts_engine = msg.get("tts_engine", self.tts_engine)
         if msg.get("input_rate"):
             self.input_rate = int(msg["input_rate"])
 
@@ -415,6 +418,7 @@ async def respond(ws: WebSocket, sess: Session, transcript: str, my_gen: int):
             pos = "disabled"
         wav = await asyncio.to_thread(
             tts.synthesize, sentence, sess.voice, sess.speed, sess.markers, pos,
+            sess.tts_engine,
         )
         if sess.gen != my_gen:        # interrupted during synthesis
             aborted = True

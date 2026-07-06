@@ -103,15 +103,24 @@ def inject_markers(text: str, markers: list, position: str) -> str:
 
 
 def synthesize(text: str, voice: str = None, speed: float = None,
-               speech_markers: list = None, position: str = "disabled") -> bytes:
-    """Synthesize `text` to 24kHz mono WAV bytes."""
+               speech_markers: list = None, position: str = "disabled",
+               engine: str = None) -> bytes:
+    """Synthesize `text` to 24kHz mono WAV bytes.
+
+    engine: "kokoro" (local), "piper" (local fallback), or "deepgram" (Aura,
+    cloud — natural, no local VRAM, reuses the Deepgram key).
+    """
+    engine = engine or config.TTS_ENGINE
     voice = voice or config.TTS_VOICE
     speed = speed if speed is not None else config.TTS_SPEED
     text = inject_markers(text, speech_markers or [], position)
     if not text.strip():
         return b""
 
-    if config.TTS_MODEL == "piper":
+    if engine == "deepgram":
+        return synthesize_deepgram(text, voice)
+
+    if engine == "piper" or config.TTS_MODEL == "piper":
         audio, sr = _piper_synth(text)
     else:
         audio, sr = _kokoro_synth(text, voice, speed)
@@ -119,6 +128,35 @@ def synthesize(text: str, voice: str = None, speed: float = None,
     buf = io.BytesIO()
     sf.write(buf, audio, sr, format="WAV", subtype="PCM_16")
     return buf.getvalue()
+
+
+_dg_tts_client = None
+
+
+def synthesize_deepgram(text: str, voice: str = None) -> bytes:
+    """Deepgram Aura TTS via a persistent keep-alive connection. Returns 24kHz
+    mono WAV bytes (same format the client already plays)."""
+    import httpx
+    global _dg_tts_client
+
+    if not config.DEEPGRAM_API_KEY:
+        raise RuntimeError("DEEPGRAM_API_KEY not set in .env")
+    model = voice or config.DEEPGRAM_TTS_MODEL
+    if _dg_tts_client is None:
+        _dg_tts_client = httpx.Client(
+            base_url="https://api.deepgram.com",
+            headers={"Authorization": f"Token {config.DEEPGRAM_API_KEY}"},
+            limits=httpx.Limits(max_keepalive_connections=4, keepalive_expiry=300),
+            timeout=30.0,
+        )
+    r = _dg_tts_client.post(
+        "/v1/speak",
+        params={"model": model, "encoding": "linear16",
+                "sample_rate": str(config.TTS_SAMPLE_RATE), "container": "wav"},
+        json={"text": text},
+    )
+    r.raise_for_status()
+    return r.content
 
 
 def _kokoro_synth(text, voice, speed):
