@@ -59,7 +59,7 @@ DEEPGRAM_AURA_VOICES = [
     "aura-2-thalia-en", "aura-2-andromeda-en", "aura-2-helena-en",
     "aura-2-apollo-en", "aura-2-arcas-en", "aura-2-aries-en",
     "aura-2-atlas-en", "aura-2-hera-en", "aura-2-orion-en", "aura-2-zeus-en",
-    "aura-asteria-en", "aura-luna-en", "aura-orion-en", "aura-athena-en",
+    "aura-asteria-en", "aura-luna-en", "aura-orion-en", "aura-athena-en",.
 ]
 
 # --- VAD (Silero) ---
