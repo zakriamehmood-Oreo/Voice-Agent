@@ -15,9 +15,10 @@ import os
 import time
 
 import numpy as np
-from fastapi import FastAPI, WebSocket, WebSocketDisconnect
+from fastapi import FastAPI, Request, WebSocket, WebSocketDisconnect
 from fastapi.middleware.cors import CORSMiddleware
-from fastapi.responses import FileResponse
+from fastapi.responses import FileResponse, JSONResponse
+from fastapi.staticfiles import StaticFiles
 
 import config
 import llm
@@ -48,10 +49,44 @@ def index():
     return FileResponse(os.path.join(_FRONTEND, "index.html"))
 
 
+# Serve frontend assets (e.g. Krisp SDK bundle + WASM/model files) from the same
+# origin — needed for the client-side Krisp integration.
+app.mount("/static", StaticFiles(directory=_FRONTEND), name="static")
+
+
 @app.get("/voices")
 def voices():
     return {"voices": config.KOKORO_VOICES,
             "deepgram_voices": config.DEEPGRAM_AURA_VOICES}
+
+
+@app.post("/realtime/token")
+async def realtime_token(req: Request):
+    """Mint a short-lived (≈1 min) ephemeral client secret for the OpenAI Realtime
+    API. The browser uses it to open a WebRTC session directly with OpenAI — our
+    standard API key never leaves the server."""
+    import httpx
+    if not config.OPENAI_API_KEY:
+        return JSONResponse({"error": "OPENAI_API_KEY not set"}, status_code=400)
+    try:
+        body = await req.json()
+    except Exception:
+        body = {}
+    session = {
+        "type": "realtime",
+        "model": body.get("model") or config.OPENAI_REALTIME_MODEL,
+        "instructions": body.get("instructions") or config.SYSTEM_PROMPT,
+        "audio": {"output": {"voice": body.get("voice") or config.OPENAI_REALTIME_VOICE}},
+    }
+    async with httpx.AsyncClient(timeout=20.0) as client:
+        r = await client.post(
+            "https://api.openai.com/v1/realtime/client_secrets",
+            headers={"Authorization": f"Bearer {config.OPENAI_API_KEY}",
+                     "Content-Type": "application/json"},
+            json={"session": session},
+        )
+    print(f"[REALTIME] token mint -> {r.status_code}", flush=True)
+    return JSONResponse(r.json(), status_code=r.status_code)
 
 
 @app.get("/last_turn.wav")

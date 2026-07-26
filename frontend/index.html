@@ -114,13 +114,16 @@
         <option value="local">Local Whisper (free)</option>
         <option value="deepgram">Deepgram (accurate, paid)</option>
         <option value="openai">OpenAI (accurate, paid)</option>
+        <option value="realtime">OpenAI Realtime (speech↔speech)</option>
         <option value="browser">Browser (free, Chrome)</option>
       </select>
     </label>
     <label>Noise suppression
       <select id="denoise">
-        <option value="deepfilternet">DeepFilterNet (best)</option>
-        <option value="rnnoise">RNNoise</option>
+        <option value="deepfilternet">DeepFilterNet (server)</option>
+        <option value="rnnoise">RNNoise (server)</option>
+        <option value="rnnoisew">RNNoise (browser)</option>
+        <option value="krisp">Krisp (browser)</option>
         <option value="webrtc">WebRTC (browser)</option>
         <option value="none">None</option>
       </select>
@@ -189,6 +192,11 @@
     <textarea id="sysprompt">You are a helpful voice assistant. Keep responses concise and conversational.</textarea>
   </details>
 </div></footer>
+
+<!-- Krisp client-side noise cancellation. No-op until you drop the downloaded
+     SDK files into frontend/krisp/ (see krisp.js); falls back to raw mic. -->
+<script src="/static/krisp.js"></script>
+<script src="/static/rnnoise-web.js"></script>
 
 <script>
 const $ = id => document.getElementById(id);
@@ -275,6 +283,32 @@ function micConstraints(){
            noiseSuppression: $("denoise").value === "webrtc",
            autoGainControl:true };
 }
+
+// --- Client-side audio pre-processor hook (Krisp) ---------------------------
+// When "Krisp (browser)" is selected we route the raw mic MediaStream through a
+// cleanup filter BEFORE capture, so noise/background-voice removal happens on the
+// client (low latency, no server GPU). Krisp is a licensed SDK, so we don't ship
+// it — instead we call a pluggable global `window.krispProcess(stream)` that must
+// return a cleaned MediaStream. Define it once you have the SDK (see
+// frontend/krisp.example.js). Until then we warn and pass the raw mic through.
+async function preprocessStream(stream){
+  // client-side denoisers map a dropdown value to a global processor function
+  const CLIENT = { krisp: "krispProcess", rnnoisew: "rnnoiseProcess" };
+  const fnName = CLIENT[$("denoise").value];
+  if (!fnName) return stream;                                 // server-side / none handled elsewhere
+  if (typeof window[fnName] === "function"){
+    try {
+      const cleaned = await window[fnName](stream);
+      if (cleaned) return cleaned;
+    } catch(e){ console.warn("client denoise failed, using raw mic:", e); }
+    return stream;
+  }
+  $("warn").style.display = "block";
+  $("warn").textContent = ($("denoise").value === "krisp")
+    ? "Krisp selected but its SDK isn't loaded (pending download). Using raw mic for now."
+    : "Client denoiser not loaded. Using raw mic.";
+  return stream;
+}
 ["voice","speed","pos","custom","model","sysprompt","denoise","vad"].forEach(id =>
   $(id).addEventListener("change", sendConfig));
 $("speed").addEventListener("input", () => $("spdv").textContent = $("speed").value + "x");
@@ -291,11 +325,15 @@ function setDisabled(id, off){
   const lbl = $(id).closest("label"); if (lbl) lbl.style.opacity = off ? "0.4" : "1";
 }
 function updateSttUI(){
-  const dg = $("stt").value === "deepgram";
-  setDisabled("denoise", dg);
-  setDisabled("vad", dg);
-  setDisabled("dgmodel", !dg);   // only usable for Deepgram
-  // relabel the shared silence slider so its meaning is clear per engine
+  const v = $("stt").value, dg = v === "deepgram", rt = v === "realtime";
+  // Realtime = OpenAI does STT+LLM+TTS+VAD itself → everything else is unused.
+  setDisabled("denoise", dg || rt);
+  setDisabled("vad", dg || rt);
+  setDisabled("dgmodel", !dg);        // only Deepgram
+  setDisabled("ttsengine", rt);       // Realtime has its own voice
+  setDisabled("voice", rt);
+  setDisabled("model", rt);           // Realtime is its own LLM
+  setDisabled("silence", rt);
   const silLbl = $("silence").closest("label");
   if (silLbl) silLbl.firstChild.textContent = dg ? "DG endpointing " : "End silence ";
 }
@@ -341,6 +379,7 @@ async function startMic(){
     throw new Error("no mediaDevices");
   }
   stream = await navigator.mediaDevices.getUserMedia({ audio: micConstraints() });
+  stream = await preprocessStream(stream);   // optional client-side Krisp cleanup
   micCtx = new AudioContext();               // native rate (usually 48000)
   if (micCtx.state === "suspended") await micCtx.resume();
   inRate = micCtx.sampleRate;
@@ -428,6 +467,7 @@ async function startRecorder(){
   }
   if (!recStream)  // default constraints: browser DSP is fine for cloud STT
     recStream = await navigator.mediaDevices.getUserMedia({ audio: micConstraints() });
+    recStream = await preprocessStream(recStream);   // optional client-side Krisp cleanup
   recMime = pickMime();
   recChunks = [];
   mediaRecorder = new MediaRecorder(recStream, recMime ? {mimeType:recMime} : undefined);
@@ -505,9 +545,76 @@ let dgProc = null, dgMode = false;   // Deepgram raw-PCM streaming path
 
 function callEngine(){ const v=$("stt").value; return (v==="openai"||v==="deepgram"||v==="local")?v:"local"; }
 
+let rtMode = false, rtcPc = null, rtcAudioEl = null, rtcDc = null;
+
+// OpenAI Realtime: full speech-to-speech. The browser opens a WebRTC session
+// directly with OpenAI using a short-lived token minted by our server. OpenAI
+// does STT + LLM + TTS + turn-taking + interruption — our pipeline is bypassed.
+async function startRealtimeCall(){
+  rtMode = true; callActive = true;
+  $("call").textContent = "📞 End Call"; $("call").classList.add("active","speaking");
+  $("talk").disabled = true; setState("connecting…");
+  try {
+    const r = await fetch("/realtime/token", { method:"POST",
+      headers:{ "Content-Type":"application/json" },
+      body: JSON.stringify({ instructions: $("sysprompt").value }) });
+    const data = await r.json();
+    const KEY = data.value;
+    if (!KEY) throw new Error((data.error && JSON.stringify(data.error)) || "no token");
+
+    rtcPc = new RTCPeerConnection();
+    rtcAudioEl = document.createElement("audio"); rtcAudioEl.autoplay = true;
+    rtcPc.ontrack = e => { rtcAudioEl.srcObject = e.streams[0]; };
+
+    callStream = await navigator.mediaDevices.getUserMedia({ audio: micConstraints() });
+    rtcPc.addTrack(callStream.getTracks()[0]);
+
+    rtcDc = rtcPc.createDataChannel("oai-events");
+    rtcDc.addEventListener("open", () => {
+      // enable transcription of the user's speech so we can show it
+      rtcDc.send(JSON.stringify({ type:"session.update",
+        session:{ audio:{ input:{ transcription:{ model:"gpt-4o-mini-transcribe" } } } } }));
+    });
+    rtcDc.addEventListener("message", onRealtimeEvent);
+
+    const offer = await rtcPc.createOffer();
+    await rtcPc.setLocalDescription(offer);
+    const sdpRes = await fetch("https://api.openai.com/v1/realtime/calls", {
+      method:"POST", body: offer.sdp,
+      headers:{ Authorization:`Bearer ${KEY}`, "Content-Type":"application/sdp" } });
+    if (!sdpRes.ok) throw new Error("SDP exchange failed: " + sdpRes.status);
+    await rtcPc.setRemoteDescription({ type:"answer", sdp: await sdpRes.text() });
+    setState("listening");
+    addTurn("sys", "Realtime session connected — just talk.");
+  } catch(e){
+    $("warn").style.display = "block";
+    $("warn").textContent = "Realtime connect failed: " + e.message;
+    endCall();
+  }
+}
+
+function onRealtimeEvent(e){
+  let ev; try { ev = JSON.parse(e.data); } catch(_) { return; }
+  const t = ev.type;
+  if (t === "conversation.item.input_audio_transcription.completed"){
+    if (ev.transcript) addTurn("user", ev.transcript); curAsst = null;
+  } else if (t === "response.audio_transcript.delta"){
+    if (!curAsst) curAsst = addTurn("asst", "");
+    curAsst.textContent += ev.delta || ""; $("log").scrollTop = $("log").scrollHeight;
+  } else if (t === "response.audio_transcript.done"){
+    curAsst = null;
+  } else if (t === "input_audio_buffer.speech_started"){
+    setState("listening");
+  } else if (t === "error"){
+    addTurn("sys", "⚠ " + ((ev.error && ev.error.message) || "realtime error"));
+  }
+}
+
 async function startCall(){
+  if ($("stt").value === "realtime"){ await startRealtimeCall(); return; }
   try {
     callStream = await navigator.mediaDevices.getUserMedia({ audio: micConstraints() });
+    callStream = await preprocessStream(callStream);   // optional client-side Krisp cleanup
   } catch(e){
     $("warn").style.display = "block";
     $("warn").textContent = "Microphone unavailable — call needs a secure context (localhost/HTTPS).";
@@ -650,6 +757,12 @@ function vadTick(){
 
 function endCall(){
   callActive = false;
+  if (rtMode){
+    if (rtcDc){ try { rtcDc.close(); } catch(e){} rtcDc = null; }
+    if (rtcPc){ try { rtcPc.close(); } catch(e){} rtcPc = null; }
+    if (rtcAudioEl){ try { rtcAudioEl.srcObject = null; rtcAudioEl.remove(); } catch(e){} rtcAudioEl = null; }
+    rtMode = false;
+  }
   if (vadTimer){ clearInterval(vadTimer); vadTimer = null; }
   if (dgMode){
     if (dgProc){ try { if (dgProc.port) dgProc.port.onmessage = null; else dgProc.onaudioprocess = null; dgProc.disconnect(); } catch(e){} dgProc = null; }

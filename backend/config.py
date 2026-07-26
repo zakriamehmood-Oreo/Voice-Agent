@@ -23,6 +23,11 @@ OPENAI_STT_MODEL = os.getenv("OPENAI_STT_MODEL", "gpt-4o-transcribe")
 # Deepgram STT (used by the "Deepgram" STT mode).
 DEEPGRAM_API_KEY = os.getenv("DEEPGRAM_API_KEY", "")
 DEEPGRAM_MODEL = os.getenv("DEEPGRAM_MODEL", "nova-3")
+
+# OpenAI Realtime API — full speech-to-speech voice agent (one model does STT +
+# LLM + TTS, native turn-taking + interruption). Browser connects via WebRTC.
+OPENAI_REALTIME_MODEL = os.getenv("OPENAI_REALTIME_MODEL", "gpt-realtime")
+OPENAI_REALTIME_VOICE = os.getenv("OPENAI_REALTIME_VOICE", "marin")
 # Silence (ms) before Deepgram ends a turn. Higher = fewer mid-sentence cutoffs
 # (at the cost of a bit more end-of-turn latency).
 DG_ENDPOINTING_MS = int(os.getenv("DG_ENDPOINTING_MS", "700"))
@@ -59,7 +64,7 @@ DEEPGRAM_AURA_VOICES = [
     "aura-2-thalia-en", "aura-2-andromeda-en", "aura-2-helena-en",
     "aura-2-apollo-en", "aura-2-arcas-en", "aura-2-aries-en",
     "aura-2-atlas-en", "aura-2-hera-en", "aura-2-orion-en", "aura-2-zeus-en",
-    "aura-asteria-en", "aura-luna-en", "aura-orion-en", "aura-athena-en",.
+    "aura-asteria-en", "aura-luna-en", "aura-orion-en", "aura-athena-en",
 ]
 
 # --- VAD (Silero) ---
