@@ -1,6 +1,6 @@
 <meta charset="utf-8" />
 <meta name="viewport" content="width=device-width, initial-scale=1" />
-<title>Voice Agent</title>
+<title>Voice Agent Backend</title>
 <link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 100 100'%3E%3Ctext y='.9em' font-size='90'%3E%F0%9F%8E%99%EF%B8%8F%3C/text%3E%3C/svg%3E" />
 <style>
   :root {
@@ -94,7 +94,7 @@
 
 <header>
   <div class="logo">🎙️</div>
-  <h1>Voice Agent</h1>
+  <h1>Voice Agent Backend</h1>
   <div class="pill"><span id="dot"></span><span id="state">connecting…</span></div>
 </header>
 
@@ -263,7 +263,8 @@ function onMessage(ev){
     $("log").scrollTop = $("log").scrollHeight;
   } else if (m.type === "transcript"){
     suppressAudio = false;   // new turn: its audio is welcome again
-    if (liveUserEl){ liveUserEl.textContent = m.text; liveUserEl.style.opacity = "1"; liveUserEl = null; }
+    if (skipNextTranscript){ skipNextTranscript = false; curAsst = null; }  // demo already showed it
+    else if (liveUserEl){ liveUserEl.textContent = m.text; liveUserEl.style.opacity = "1"; liveUserEl = null; }
     else addTurn("user", m.text);
     curAsst = null;
   } else if (m.type === "response"){
@@ -811,11 +812,18 @@ $("readstop").onclick = () => { ws.send(JSON.stringify({ type:"cancel" })); stop
 // --- Demo Call: play a scripted hands-free conversation (for screen-recording,
 // no talking needed). Each line is sent as a user turn; the agent replies with
 // voice, and we wait for it to finish before the next line. ---
-let idleResolvers = [], demoRunning = false;
+let idleResolvers = [], demoRunning = false, skipNextTranscript = false;
 function waitForIdle(timeout = 40000){
   return new Promise(res => { const t = setTimeout(res, timeout); idleResolvers.push(() => { clearTimeout(t); res(); }); });
 }
 const sleep = ms => new Promise(r => setTimeout(r, ms));
+// wait until the queued TTS audio has actually finished playing (not just sent)
+async function waitForPlayback(){
+  if (!playCtx) return;
+  let guard = 0;
+  while (playAt > playCtx.currentTime + 0.05 && guard++ < 600){ await sleep(120); }
+}
+const DEMO_USER_VOICE = "am_michael";   // male Kokoro voice for the "caller"
 const DEMO_SCRIPT = [
   "Hi! What can this voice agent actually do?",
   "Nice. Which speech-to-text options does it support?",
@@ -840,12 +848,25 @@ async function playDemo(){
   ws.send(JSON.stringify({ type:"config", system_prompt: DEMO_PROMPT }));  // coherent answers
   for (const line of DEMO_SCRIPT){
     if (!demoRunning) break;
-    await sleep(700);
+    await sleep(900);
+    // 1) the "caller" speaks — shown as a user bubble, narrated in a male voice
+    addTurn("user", line);
+    setState("caller speaking…");
+    ws.send(JSON.stringify({ type:"read", text: line, voice: DEMO_USER_VOICE, engine:"kokoro", quiet:true }));
+    await waitForIdle();          // server finished sending the caller's audio
+    await waitForPlayback();      // …and it finished playing
+    if (!demoRunning) break;
+    await sleep(800);             // natural beat before the agent answers
+    // 2) the agent answers with its own (selected) voice
+    skipNextTranscript = true;    // we already showed the user bubble above
     ws.send(JSON.stringify({ type:"text_turn", text: line }));
-    await waitForIdle();                         // wait for the agent's reply to finish
+    await waitForIdle();          // agent reply generated + audio sent
+    await waitForPlayback();      // …and finished playing
+    await sleep(1100);            // pause before the next caller line
   }
   demoRunning = false;
   $("demo").textContent = "🎬 Demo Call";
+  setState("idle");
 }
 $("demo").onclick = () => {
   if (demoRunning){ demoRunning = false; ws.send(JSON.stringify({type:"cancel"})); stopPlayback(); $("demo").textContent = "🎬 Demo Call"; }

@@ -331,24 +331,29 @@ import re as _re
 _SENT_SPLIT = _re.compile(r"(?<=[.!?])\s+|\n+")
 
 
-async def read_text(ws: WebSocket, sess: Session, text: str, my_gen: int):
-    """Read arbitrary text aloud with the selected TTS voice — split into
-    sentences and synthesized one at a time so playback starts fast and pauses
-    fall naturally at sentence/paragraph boundaries. Cancellable via `cancel`."""
+async def read_text(ws: WebSocket, sess: Session, text: str, my_gen: int,
+                    voice: str = None, engine: str = None, quiet: bool = False):
+    """Read arbitrary text aloud, split into sentences so playback starts fast and
+    pauses fall naturally. `voice`/`engine` override the session defaults (used by
+    the demo to narrate the user's lines in a different voice). `quiet` sends audio
+    only (no assistant-text messages). Cancellable via `cancel`."""
     text = (text or "").strip()
     if not text:
         await _status(ws, "idle")
         return
+    voice = voice or sess.voice
+    engine = engine or sess.tts_engine
     sentences = [s.strip() for s in _SENT_SPLIT.split(text) if s and s.strip()]
-    print(f"[READ] {len(sentences)} sentence(s), {len(text)} chars, "
-          f"engine={sess.tts_engine} voice={sess.voice}", flush=True)
+    print(f"[READ] {len(sentences)} sentence(s), engine={engine} voice={voice} "
+          f"quiet={quiet}", flush=True)
     await _status(ws, "speaking")
     for s in sentences:
         if sess.gen != my_gen:            # a new turn / cancel interrupted us
             return
-        await _send_json(ws, type="response", text=s, partial=True)
+        if not quiet:
+            await _send_json(ws, type="response", text=s, partial=True)
         wav = await asyncio.to_thread(
-            tts.synthesize, s, sess.voice, sess.speed, None, "disabled", sess.tts_engine)
+            tts.synthesize, s, voice, sess.speed, None, "disabled", engine)
         if sess.gen != my_gen:
             return
         if wav:
@@ -610,7 +615,9 @@ async def websocket_endpoint(ws: WebSocket):
             elif mtype == "read":
                 # read arbitrary pasted/uploaded text aloud (no LLM), TTS only
                 my_gen = sess.bump_gen()
-                asyncio.create_task(_run(read_text(ws, sess, data.get("text", ""), my_gen)))
+                asyncio.create_task(_run(read_text(
+                    ws, sess, data.get("text", ""), my_gen,
+                    data.get("voice"), data.get("engine"), data.get("quiet", False))))
             elif mtype == "audio_blob":
                 # blob STT mode: a complete recorded file is about to stream in.
                 sess.receiving_blob = True
