@@ -67,6 +67,55 @@ Optional TTS fallback: **Piper** (`TTS_MODEL=piper`), near-zero CPU latency, les
 - Adjust **TTS voice**, **speed** (0.5×–2×), **LLM model**, and the **system prompt**
   live — changes apply to the next turn. **Clear** resets the conversation.
 
+## Docker deployment (recommended)
+
+The app ships as a GPU container that **auto-starts on server reboot** and is
+one-command deployable.
+
+**Prerequisites (host):** Docker + Docker Compose, the **NVIDIA Container Toolkit**,
+and a **healthy GPU driver** (`nvidia-smi` must work — after any driver update the
+box must be rebooted so the kernel module matches userspace).
+
+```bash
+cd "/data/Voice Agent"
+./deploy.sh              # build image, (re)start container, tail logs
+./deploy.sh --no-logs    # routine redeploy after a code change
+./deploy.sh down         # stop & remove
+docker compose ps        # status / health
+docker compose logs -f   # logs
+```
+
+Details:
+- **Auto-boot:** `docker-compose.yml` sets `restart: unless-stopped` and the Docker
+  daemon is enabled on boot, so the container comes back after every reboot.
+- **GPU:** `gpus: all` (needs the NVIDIA Container Toolkit).
+- **DNS:** the compose file sets `dns: [8.8.8.8, 1.1.1.1]` — required because the
+  host's systemd-resolved stub (`127.0.0.53`) isn't reachable from a user-defined
+  Docker network (breaks model downloads *and* the OpenAI/Deepgram API calls).
+- **Secrets & TLS:** `.env` and `certs/` are **mounted** (not baked into the image).
+- **Models:** persisted via bind-mounts / volumes so they download once.
+- Any **code change (backend or frontend) requires a rebuild** (`./deploy.sh`),
+  since the container bakes in the code — unlike the dev `start.sh` flow.
+
+> Note: only run ONE of the two — the Docker container **or** the `start.sh` /
+> systemd service — since both bind port 8001. `deploy.sh` disables the legacy
+> systemd service automatically on first run.
+
+## Read text / file aloud
+
+Under the controls, open **"📖 Read text / file aloud (TTS)"**: paste text or upload
+a `.txt`/`.md` file and click **Read aloud**. It's synthesized with the selected
+TTS voice, split into sentences so playback starts fast and pauses fall naturally;
+**Stop** cancels. (No LLM involved — pure text-to-speech.)
+
+## Demo Call (for screen recordings)
+
+Click **🎬 Demo Call** to play a scripted, hands-free conversation — each line is
+sent as a user turn and the agent replies with voice, waiting for each reply to
+finish before the next. Great for recording a demo video without talking into the
+mic. Click again to stop. Edit `DEMO_SCRIPT` in `frontend/index.html` to change the
+lines.
+
 ## VRAM Budget
 
 | Component | Device | Approx. VRAM |

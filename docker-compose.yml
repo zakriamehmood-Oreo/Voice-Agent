@@ -1,0 +1,30 @@
+services:
+  voice-agent:
+    build: .
+    image: voice-agent:latest
+    container_name: voice-agent
+    restart: unless-stopped          # auto-starts on boot + restarts on crash
+    gpus: all                        # requires NVIDIA Container Toolkit on host
+    dns:                             # host uses systemd-resolved stub (127.0.0.53),
+      - 8.8.8.8                      # unreachable from a user-defined docker net —
+      - 1.1.1.1                      # so set explicit public DNS for model dl + APIs
+    ports:
+      - "8001:8001"
+    env_file:
+      - .env                         # OPENAI/DEEPGRAM/API_AUTH_TOKEN etc.
+    environment:
+      PORT: "8001"
+      RELOAD: "0"
+      HF_HUB_OFFLINE: "1"
+      TRANSFORMERS_OFFLINE: "1"
+    volumes:
+      - ./.env:/app/.env:ro                    # config.py loads dotenv from /app/.env
+      - ./certs:/certs:ro                      # self-signed TLS certs
+      - ./models/hf:/root/.cache/huggingface   # HF hub cache — all models pre-downloaded
+      - ./models:/app/models                   # faster-whisper weights
+    healthcheck:
+      test: ["CMD", "curl", "-fsk", "https://localhost:8001/voices"]
+      interval: 30s
+      timeout: 5s
+      retries: 3
+      start_period: 90s              # allow model load on first boot

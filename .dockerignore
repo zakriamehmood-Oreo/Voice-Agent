@@ -1,0 +1,17 @@
+# Keep the build context small and secrets/artifacts out of the image
+.venv/
+venv/
+env/
+__pycache__/
+**/__pycache__/
+*.py[cod]
+.git/
+.gitignore
+models/            # local model cache (huge) — re-downloaded into a volume at runtime
+certs/             # mounted at runtime, not baked into the image
+.env               # secrets — provided at runtime via env_file / volume
+*.wav
+*.webm
+SUMMARY.md
+openapi.yaml
+README.md

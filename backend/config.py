@@ -16,6 +16,9 @@ load_dotenv(os.path.join(_ROOT, ".env"))
 OPENAI_API_KEY = os.getenv("OPENAI_API_KEY", "")
 OPENAI_MODEL = os.getenv("OPENAI_MODEL", "gpt-4o-mini")
 OPENAI_BASE_URL = os.getenv("OPENAI_BASE_URL", "https://api.openai.com/v1")
+
+# Bearer token protecting the REST endpoints (e.g. POST /tts). Set in .env.
+API_AUTH_TOKEN = os.getenv("API_AUTH_TOKEN", "")
 # Hosted speech-to-text (used by the default "OpenAI" STT mode). Falls back to
 # whisper-1 automatically if the primary model is unavailable.
 OPENAI_STT_MODEL = os.getenv("OPENAI_STT_MODEL", "gpt-4o-transcribe")

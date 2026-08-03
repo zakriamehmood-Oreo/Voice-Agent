@@ -106,6 +106,7 @@
   <div class="talkrow">
     <button id="talk" class="talk" disabled>Hold to Talk</button>
     <button id="call" class="call">📞 Start Call</button>
+    <button id="demo" class="call" style="background:linear-gradient(135deg,#8b5cf6,#6366f1)">🎬 Demo Call</button>
   </div>
 
   <div class="row">
@@ -191,6 +192,16 @@
     <summary>System Prompt</summary>
     <textarea id="sysprompt">You are a helpful voice assistant. Keep responses concise and conversational.</textarea>
   </details>
+
+  <details>
+    <summary>📖 Read text / file aloud (TTS)</summary>
+    <textarea id="readtext" placeholder="Paste text here, or upload a .txt file below — it will be read aloud with the selected TTS voice, pausing naturally at sentences."></textarea>
+    <div class="row" style="margin-top:10px">
+      <label>Upload file <input type="file" id="readfile" accept=".txt,.md,text/plain" /></label>
+      <button class="btn" id="readbtn">▶ Read aloud</button>
+      <button class="btn" id="readstop">⏹ Stop</button>
+    </div>
+  </details>
 </div></footer>
 
 <!-- Krisp client-side noise cancellation. No-op until you drop the downloaded
@@ -235,6 +246,7 @@ function onMessage(ev){
   const m = JSON.parse(ev.data);
   if (m.type === "status"){
     setState(callActive && m.state === "idle" ? "listening" : m.state);
+    if (m.state === "idle"){ const rs = idleResolvers; idleResolvers = []; rs.forEach(r => r()); }
     if (callActive){
       $("call").classList.toggle("speaking", m.state === "speaking");
       $("call").classList.toggle("listening", m.state !== "speaking");
@@ -780,6 +792,65 @@ function endCall(){
 }
 
 $("call").onclick = () => { callActive ? endCall() : startCall(); };
+
+// --- Read text / file aloud (TTS only, no LLM) ---
+$("readfile").addEventListener("change", async e => {
+  const f = e.target.files[0]; if (!f) return;
+  $("readtext").value = await f.text();
+});
+$("readbtn").onclick = async () => {
+  const text = $("readtext").value.trim();
+  if (!text) return;
+  if (playCtx && playCtx.state === "suspended") await playCtx.resume();
+  else if (!playCtx){ playCtx = new AudioContext(); }
+  suppressAudio = false;
+  ws.send(JSON.stringify({ type:"read", text }));
+};
+$("readstop").onclick = () => { ws.send(JSON.stringify({ type:"cancel" })); stopPlayback(); };
+
+// --- Demo Call: play a scripted hands-free conversation (for screen-recording,
+// no talking needed). Each line is sent as a user turn; the agent replies with
+// voice, and we wait for it to finish before the next line. ---
+let idleResolvers = [], demoRunning = false;
+function waitForIdle(timeout = 40000){
+  return new Promise(res => { const t = setTimeout(res, timeout); idleResolvers.push(() => { clearTimeout(t); res(); }); });
+}
+const sleep = ms => new Promise(r => setTimeout(r, ms));
+const DEMO_SCRIPT = [
+  "Hi! What can this voice agent actually do?",
+  "Nice. Which speech-to-text options does it support?",
+  "And what about the text-to-speech voices?",
+  "Can it handle me interrupting it mid-sentence?",
+  "Perfect. Thanks for the walkthrough!",
+];
+const DEMO_PROMPT = "You are the demo voice agent for this project. It's a real-time "
+  + "voice assistant with swappable engines: speech-to-text via local Whisper, Deepgram, "
+  + "or OpenAI; text-to-speech via Kokoro or Deepgram Aura; noise suppression via "
+  + "DeepFilterNet or RNNoise; plus a full OpenAI Realtime speech-to-speech mode. It "
+  + "supports live transcription, barge-in interruption, and hands-free call mode. Answer "
+  + "in one or two short, natural, conversational sentences.";
+async function playDemo(){
+  if (demoRunning) return;
+  demoRunning = true;
+  $("demo").textContent = "⏹ Stop demo";
+  if (playCtx && playCtx.state === "suspended") await playCtx.resume();
+  else if (!playCtx) playCtx = new AudioContext();
+  suppressAudio = false;
+  ws.send(JSON.stringify({ type:"clear" }));   // fresh conversation
+  ws.send(JSON.stringify({ type:"config", system_prompt: DEMO_PROMPT }));  // coherent answers
+  for (const line of DEMO_SCRIPT){
+    if (!demoRunning) break;
+    await sleep(700);
+    ws.send(JSON.stringify({ type:"text_turn", text: line }));
+    await waitForIdle();                         // wait for the agent's reply to finish
+  }
+  demoRunning = false;
+  $("demo").textContent = "🎬 Demo Call";
+}
+$("demo").onclick = () => {
+  if (demoRunning){ demoRunning = false; ws.send(JSON.stringify({type:"cancel"})); stopPlayback(); $("demo").textContent = "🎬 Demo Call"; }
+  else playDemo();
+};
 
 // populate voices from server, fall back to a static list
 // voice lists per TTS engine; the dropdown repopulates when the engine changes

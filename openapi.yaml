@@ -1,0 +1,204 @@
+openapi: 3.0.3
+info:
+  title: Voice Agent API
+  version: "1.0.0"
+  description: |
+    Real-time voice agent: speech-to-text → LLM → text-to-speech, with swappable
+    engines. This spec covers the **REST/HTTP** surface. The core real-time
+    conversation runs over a **WebSocket** at `/ws` (documented at the bottom of
+    this description, since OpenAPI 3.0 cannot formally describe WebSockets).
+
+    ## Authentication
+    Protected REST endpoints use a **Bearer token** (`API_AUTH_TOKEN`, set in
+    `.env`):
+
+        Authorization: Bearer <API_AUTH_TOKEN>
+
+    Currently `POST /tts` requires it. If the token is not configured server-side,
+    protected endpoints fail closed with `503`.
+
+    ## WebSocket `/ws` (not in the paths below)
+    Bidirectional. Client → server sends control JSON and binary audio; server →
+    client sends status/transcript/response JSON and binary WAV audio.
+
+    Client → server (JSON `type`):
+    - `config` — set voice, speed, markers, system_prompt, model, denoise, vad, tts_engine
+    - `start` / `end` — push-to-talk boundaries (PCM streamed as binary between them)
+    - `audio_blob` {format, engine} → binary chunks → `audio_done` — push-to-talk (MediaRecorder)
+    - `turn_start` {format, engine} → binary chunks → `turn_end` {had_speech} — call-mode streaming
+    - `dg_start` {sample_rate, model, endpointing} → binary PCM → `dg_stop` — Deepgram live streaming
+    - `cancel` — barge-in (abort the in-progress response)
+    - `clear` — reset conversation history
+    - `ping` — keepalive
+
+    Server → client (JSON `type`):
+    - `status` {state: idle|listening|processing|speaking|no_speech}
+    - `transcript` {text} — finalized user turn
+    - `partial_transcript` {text} — live interim transcript
+    - `response` {text, partial} — assistant text (streamed by sentence)
+    - `error` {text}, `pong`
+    - **binary frames** — WAV audio to play
+
+servers:
+  - url: https://13.127.136.155:8001
+    description: EC2 (self-signed TLS — accept the cert warning)
+  - url: https://localhost:8001
+    description: Local
+
+tags:
+  - name: TTS
+  - name: Realtime
+  - name: Meta
+
+paths:
+  /:
+    get:
+      tags: [Meta]
+      summary: Serve the single-page web UI
+      responses:
+        "200":
+          description: HTML page
+          content:
+            text/html:
+              schema: { type: string }
+
+  /voices:
+    get:
+      tags: [Meta]
+      summary: List available TTS voices
+      responses:
+        "200":
+          description: Kokoro + Deepgram Aura voice lists
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  voices:
+                    type: array
+                    items: { type: string }
+                    example: ["af_heart", "am_michael", "bf_emma"]
+                  deepgram_voices:
+                    type: array
+                    items: { type: string }
+                    example: ["aura-2-thalia-en", "aura-2-hera-en"]
+
+  /tts:
+    post:
+      tags: [TTS]
+      summary: Kokoro text-to-speech
+      description: Synthesize text to 24 kHz mono WAV using the local Kokoro model.
+      security:
+        - bearerAuth: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/TTSRequest"
+            examples:
+              basic:
+                value: { text: "Hello, this is Kokoro.", voice: "af_heart", speed: 1.0 }
+      responses:
+        "200":
+          description: WAV audio (24 kHz, mono, PCM16)
+          content:
+            audio/wav:
+              schema: { type: string, format: binary }
+        "400":
+          description: Missing/invalid body or empty text
+          content: { application/json: { schema: { $ref: "#/components/schemas/Error" } } }
+        "401":
+          description: Missing or invalid bearer token
+          content: { application/json: { schema: { $ref: "#/components/schemas/Error" } } }
+        "413":
+          description: Text too long (max 5000 chars)
+          content: { application/json: { schema: { $ref: "#/components/schemas/Error" } } }
+        "500":
+          description: Synthesis failed
+          content: { application/json: { schema: { $ref: "#/components/schemas/Error" } } }
+        "503":
+          description: API auth not configured server-side
+          content: { application/json: { schema: { $ref: "#/components/schemas/Error" } } }
+
+  /realtime/token:
+    post:
+      tags: [Realtime]
+      summary: Mint an ephemeral OpenAI Realtime client secret
+      description: |
+        Returns a short-lived (~1 min) ephemeral key the browser uses to open a
+        WebRTC session directly with the OpenAI Realtime API. The server's OpenAI
+        key never reaches the client.
+      requestBody:
+        required: false
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/RealtimeTokenRequest"
+      responses:
+        "200":
+          description: Ephemeral client secret + session config (from OpenAI)
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  value: { type: string, example: "ek_6a63d0..." }
+                  expires_at: { type: integer }
+                  session: { type: object }
+        "400":
+          description: OPENAI_API_KEY not set
+          content: { application/json: { schema: { $ref: "#/components/schemas/Error" } } }
+
+  /last_turn.wav:
+    get:
+      tags: [Meta]
+      summary: Debug — last audio the server received (16 kHz WAV)
+      responses:
+        "200":
+          description: WAV audio
+          content:
+            audio/wav:
+              schema: { type: string, format: binary }
+        "200_none":
+          description: No turn captured yet (returns JSON error object)
+
+components:
+  securitySchemes:
+    bearerAuth:
+      type: http
+      scheme: bearer
+      description: "Value of API_AUTH_TOKEN from the server's .env"
+
+  schemas:
+    TTSRequest:
+      type: object
+      required: [text]
+      properties:
+        text:
+          type: string
+          maxLength: 5000
+          example: "Hello, this is the Kokoro endpoint."
+        voice:
+          type: string
+          default: af_heart
+          description: Any voice from GET /voices (Kokoro)
+          example: af_heart
+        speed:
+          type: number
+          format: float
+          minimum: 0.5
+          maximum: 2.0
+          default: 1.0
+
+    RealtimeTokenRequest:
+      type: object
+      properties:
+        model: { type: string, example: gpt-realtime }
+        voice: { type: string, example: marin }
+        instructions: { type: string, description: System prompt for the agent }
+
+    Error:
+      type: object
+      properties:
+        detail: { type: string }

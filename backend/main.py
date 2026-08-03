@@ -12,12 +12,13 @@ the event loop stays free.
 import asyncio
 import json
 import os
+import secrets
 import time
 
 import numpy as np
-from fastapi import FastAPI, Request, WebSocket, WebSocketDisconnect
+from fastapi import Depends, FastAPI, Header, HTTPException, Request, WebSocket, WebSocketDisconnect
 from fastapi.middleware.cors import CORSMiddleware
-from fastapi.responses import FileResponse, JSONResponse
+from fastapi.responses import FileResponse, JSONResponse, Response
 from fastapi.staticfiles import StaticFiles
 
 import config
@@ -58,6 +59,51 @@ app.mount("/static", StaticFiles(directory=_FRONTEND), name="static")
 def voices():
     return {"voices": config.KOKORO_VOICES,
             "deepgram_voices": config.DEEPGRAM_AURA_VOICES}
+
+
+def require_auth(authorization: str = Header(None)):
+    """Bearer-token auth for REST endpoints. Constant-time compare."""
+    token = config.API_AUTH_TOKEN
+    if not token:
+        raise HTTPException(status_code=503,
+                            detail="API auth not configured (set API_AUTH_TOKEN in .env)")
+    expected = f"Bearer {token}"
+    if not authorization or not secrets.compare_digest(authorization, expected):
+        raise HTTPException(status_code=401, detail="Missing or invalid bearer token")
+
+
+@app.post("/tts", dependencies=[Depends(require_auth)])
+async def tts_endpoint(req: Request):
+    """Kokoro text-to-speech. Auth: `Authorization: Bearer <API_AUTH_TOKEN>`.
+
+    Body JSON: {"text": "...", "voice": "af_heart", "speed": 1.0}
+    Returns 24kHz mono WAV audio (audio/wav).
+    """
+    try:
+        body = await req.json()
+    except Exception:
+        raise HTTPException(status_code=400, detail="Body must be JSON")
+    text = (body.get("text") or "").strip()
+    if not text:
+        raise HTTPException(status_code=400, detail="'text' is required")
+    if len(text) > 5000:
+        raise HTTPException(status_code=413, detail="'text' too long (max 5000 chars)")
+    voice = body.get("voice") or config.TTS_VOICE
+    try:
+        speed = float(body.get("speed", config.TTS_SPEED))
+    except (TypeError, ValueError):
+        raise HTTPException(status_code=400, detail="'speed' must be a number")
+    speed = max(0.5, min(speed, 2.0))
+    try:
+        wav = await asyncio.to_thread(
+            tts.synthesize, text, voice, speed, None, "disabled", "kokoro")
+    except Exception as e:
+        print(f"[TTS-API] error: {e}", flush=True)
+        raise HTTPException(status_code=500, detail=f"synthesis failed: {e}")
+    if not wav:
+        raise HTTPException(status_code=500, detail="empty audio")
+    return Response(content=wav, media_type="audio/wav",
+                    headers={"Content-Disposition": 'inline; filename="tts.wav"'})
 
 
 @app.post("/realtime/token")
@@ -279,6 +325,36 @@ async def dg_close(sess: Session):
     if sess.dg_reader is not None:
         sess.dg_reader.cancel()
         sess.dg_reader = None
+
+
+import re as _re
+_SENT_SPLIT = _re.compile(r"(?<=[.!?])\s+|\n+")
+
+
+async def read_text(ws: WebSocket, sess: Session, text: str, my_gen: int):
+    """Read arbitrary text aloud with the selected TTS voice — split into
+    sentences and synthesized one at a time so playback starts fast and pauses
+    fall naturally at sentence/paragraph boundaries. Cancellable via `cancel`."""
+    text = (text or "").strip()
+    if not text:
+        await _status(ws, "idle")
+        return
+    sentences = [s.strip() for s in _SENT_SPLIT.split(text) if s and s.strip()]
+    print(f"[READ] {len(sentences)} sentence(s), {len(text)} chars, "
+          f"engine={sess.tts_engine} voice={sess.voice}", flush=True)
+    await _status(ws, "speaking")
+    for s in sentences:
+        if sess.gen != my_gen:            # a new turn / cancel interrupted us
+            return
+        await _send_json(ws, type="response", text=s, partial=True)
+        wav = await asyncio.to_thread(
+            tts.synthesize, s, sess.voice, sess.speed, None, "disabled", sess.tts_engine)
+        if sess.gen != my_gen:
+            return
+        if wav:
+            await ws.send_bytes(wav)
+    if sess.gen == my_gen:
+        await _status(ws, "idle")
 
 
 async def process_turn(ws: WebSocket, sess: Session, my_gen: int):
@@ -531,6 +607,10 @@ async def websocket_endpoint(ws: WebSocket):
                 my_gen = sess.bump_gen()
                 await _status(ws, "processing")
                 asyncio.create_task(_run(respond(ws, sess, data.get("text", ""), my_gen)))
+            elif mtype == "read":
+                # read arbitrary pasted/uploaded text aloud (no LLM), TTS only
+                my_gen = sess.bump_gen()
+                asyncio.create_task(_run(read_text(ws, sess, data.get("text", ""), my_gen)))
             elif mtype == "audio_blob":
                 # blob STT mode: a complete recorded file is about to stream in.
                 sess.receiving_blob = True
