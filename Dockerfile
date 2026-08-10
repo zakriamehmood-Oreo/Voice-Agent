@@ -13,7 +13,7 @@ ENV PYTHONUNBUFFERED=1 \
 # System deps: espeak-ng (Kokoro G2P), libsndfile (soundfile),
 # build tools (webrtcvad C ext), ffmpeg libs pulled in by PyAV wheels.
 RUN apt-get update && apt-get install -y --no-install-recommends \
-      espeak-ng libsndfile1 build-essential ca-certificates curl && \
+      espeak-ng libsndfile1 build-essential ca-certificates curl git && \
     rm -rf /var/lib/apt/lists/*
 
 WORKDIR /app

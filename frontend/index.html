@@ -164,8 +164,8 @@
     <label>Speed <span id="spdv">1.0x</span>
       <input id="speed" type="range" min="0.5" max="2" step="0.1" value="1" />
     </label>
-    <label>Mic gate <span id="gatev">0.008</span>
-      <input id="gate" type="range" min="0" max="0.05" step="0.001" value="0.008" />
+    <label>Mic gate <span id="gatev">0.010</span>
+      <input id="gate" type="range" min="0" max="0.05" step="0.001" value="0.010" />
     </label>
     <label>End silence <span id="silv">0.8s</span>
       <input id="silence" type="range" min="0.4" max="2" step="0.1" value="0.8" />
@@ -584,9 +584,11 @@ async function startRealtimeCall(){
 
     rtcDc = rtcPc.createDataChannel("oai-events");
     rtcDc.addEventListener("open", () => {
-      // enable transcription of the user's speech so we can show it
+      // enable transcription of the user's speech so we can show it.
+      // GA Realtime requires session.type on session.update.
       rtcDc.send(JSON.stringify({ type:"session.update",
-        session:{ audio:{ input:{ transcription:{ model:"gpt-4o-mini-transcribe" } } } } }));
+        session:{ type:"realtime",
+                  audio:{ input:{ transcription:{ model:"gpt-4o-mini-transcribe" } } } } }));
     });
     rtcDc.addEventListener("message", onRealtimeEvent);
 
@@ -749,12 +751,19 @@ function vadTick(){
   const gate = parseFloat($("gate").value);
   const now = performance.now();
   if (rms > gate){
-    voicedRun++; silenceStart = 0; segHasSpeech = true;
-    // barge-in: the user talks over the agent -> cut it off and tell the server
-    if (agentSpeaking && voicedRun >= 3){
-      stopPlayback();
-      suppressAudio = true;
-      ws.send(JSON.stringify({type:"cancel"}));
+    voicedRun++;
+    if (agentSpeaking){
+      // The agent is talking. Mic input here is almost always ECHO of the agent
+      // (the "thank you… thank you…" loop). ONLY treat it as real speech if it's
+      // a strong, sustained barge-in — otherwise ignore it (no turn is started).
+      if (rms > gate * 2.2 && voicedRun >= 5){
+        stopPlayback(); suppressAudio = true;
+        ws.send(JSON.stringify({type:"cancel"}));
+        segHasSpeech = true; silenceStart = 0;    // begin capturing the real interruption
+      }
+      // else: echo — do NOT set segHasSpeech, so no turn will finalize
+    } else {
+      segHasSpeech = true; silenceStart = 0;      // normal listening
     }
   } else {
     voicedRun = 0;

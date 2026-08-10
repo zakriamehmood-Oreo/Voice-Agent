@@ -156,6 +156,44 @@ def _webrtc_trim(a16: np.ndarray, aggressiveness: int = 2) -> np.ndarray:
     return np.concatenate(kept).astype(np.float32) / 32767.0
 
 
+# --- Whisper hallucination filter -------------------------------------------
+# Whisper (trained on YouTube captions) emits these on silence/noise/echo. When
+# the WHOLE transcript is one of these (or a repetition of one), we drop it so it
+# never triggers a turn — this is the main cause of the "thank you… thank you…"
+# feedback loop in call mode.
+_HALLUCINATIONS = {
+    "thank you", "thanks", "thank you.", "thanks.", "thank you very much",
+    "thank you very much.", "thank you so much", "thanks for watching",
+    "thanks for watching!", "thank you for watching", "please subscribe",
+    "you", "bye", "bye.", "bye bye", "so", "okay", "ok", "yeah", "uh", "um",
+    "mm", "mhm", "i'm sorry", ".", "subtitles by the amara.org community",
+    "please subscribe to my channel",
+}
+_HALLU_WORDS = {"thank", "you", "very", "much", "thanks", "so", "for", "watching"}
+
+
+def _drop_hallucination(text: str) -> str:
+    t = (text or "").strip()
+    if not t:
+        return ""
+    norm = _re.sub(r"[^\w\s]", "", t.lower())
+    norm = _re.sub(r"\s+", " ", norm).strip()
+    if not norm or norm in _HALLUCINATIONS:
+        return ""
+    words = norm.split()
+    # repeated "thank you [very much] [thank you] ..." → hallucination
+    if "thank" in words and set(words) <= _HALLU_WORDS:
+        return ""
+    # single filler word alone
+    if len(words) == 1 and words[0] in {"you", "so", "bye", "okay", "ok",
+                                        "yeah", "uh", "um", "thanks", "mm", "mhm"}:
+        return ""
+    return t
+
+
+import re as _re
+
+
 # -------------------------------------------------------------------- transcribe
 def transcribe_array(a16: np.ndarray, vad_engine: str = "silero") -> str:
     load()
@@ -169,8 +207,10 @@ def transcribe_array(a16: np.ndarray, vad_engine: str = "silero") -> str:
         a16, language="en", beam_size=config.WHISPER_BEAM_SIZE,
         vad_filter=use_silero, vad_parameters={"min_silence_duration_ms": 300},
         condition_on_previous_text=False, no_speech_threshold=0.6,
+        log_prob_threshold=-0.8, compression_ratio_threshold=2.2,
+        hallucination_silence_threshold=1.0,
     )
-    return " ".join(s.text for s in segments).strip()
+    return _drop_hallucination(" ".join(s.text for s in segments).strip())
 
 
 def transcribe_bytes_local(data: bytes, fmt: str = "webm",
@@ -215,7 +255,7 @@ def transcribe_bytes_openai(data: bytes, fmt: str = "webm",
     except Exception as e:
         print(f"[STT] OpenAI '{model}' failed ({e}); retrying whisper-1.", flush=True)
         resp = _call("whisper-1")
-    return (getattr(resp, "text", "") or "").strip()
+    return _drop_hallucination((getattr(resp, "text", "") or "").strip())
 
 
 _DG_CONTENT_TYPE = {"webm": "audio/webm", "ogg": "audio/ogg",
@@ -270,7 +310,8 @@ def transcribe_bytes_deepgram(data: bytes, fmt: str = "webm",
     )
     r.raise_for_status()
     j = r.json()
-    return (j["results"]["channels"][0]["alternatives"][0]["transcript"] or "").strip()
+    return _drop_hallucination(
+        (j["results"]["channels"][0]["alternatives"][0]["transcript"] or "").strip())
 
 
 # Legacy raw-PCM path (push-to-talk "Server PCM" mode), kept for completeness.
